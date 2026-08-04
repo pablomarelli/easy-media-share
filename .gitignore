@@ -1,0 +1,13 @@
+.idea/
+.vscode/
+.DS_Store
+
+bin/
+data/
+frontend/dist/
+frontend/node_modules/
+frontend/coverage/
+
+*.db
+*.db-shm
+*.db-wal
