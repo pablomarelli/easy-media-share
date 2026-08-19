@@ -2,6 +2,8 @@ package uploads
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -39,6 +41,16 @@ type Service struct {
 	handler      http.Handler
 }
 
+type creationReservation struct {
+	shareID        string
+	expectedFileID string
+	attemptID      string
+	uploadID       string
+	reserved       bool
+}
+
+type creationReservationKey struct{}
+
 func New(directory string, limits Limits, abandonedAge time.Duration, shareService *shares.Service) (*Service, error) {
 	if err := os.MkdirAll(directory, 0o700); err != nil {
 		return nil, fmt.Errorf("create upload directory: %w", err)
@@ -62,14 +74,15 @@ func New(directory string, limits Limits, abandonedAge time.Duration, shareServi
 	}
 
 	handler, err := tusd.NewHandler(tusd.Config{
-		BasePath:                  BasePath,
-		StoreComposer:             composer,
-		MaxSize:                   limits.MaxFileSize,
-		DisableDownload:           true,
-		DisableConcatenation:      true,
-		PreUploadCreateCallback:   service.beforeCreate,
-		PreFinishResponseCallback: service.beforeFinish,
-		RespectForwardedHeaders:   true,
+		BasePath:                   BasePath,
+		StoreComposer:              composer,
+		MaxSize:                    limits.MaxFileSize,
+		DisableDownload:            true,
+		DisableConcatenation:       true,
+		PreUploadCreateCallback:    service.beforeCreate,
+		PreUploadTerminateCallback: service.beforeTerminate,
+		PreFinishResponseCallback:  service.beforeFinish,
+		RespectForwardedHeaders:    true,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create upload handler: %w", err)
@@ -91,14 +104,24 @@ func (service *Service) ServeHTTP(response http.ResponseWriter, request *http.Re
 			if err == nil {
 				info, infoErr := upload.GetInfo(request.Context())
 				if infoErr == nil {
-					if info.Offset >= info.Size {
-						http.Error(response, "completed uploads cannot be terminated", http.StatusConflict)
-						return
-					}
 					terminated = &info
 				}
 			}
 		}
+	}
+	if request.Method == http.MethodPost {
+		reservation := &creationReservation{}
+		request = request.WithContext(context.WithValue(request.Context(), creationReservationKey{}, reservation))
+		tracked := &statusWriter{ResponseWriter: response, status: http.StatusOK}
+		service.handler.ServeHTTP(tracked, request)
+		if tracked.status != http.StatusCreated && reservation.reserved {
+			if _, err := service.store.GetUpload(request.Context(), reservation.uploadID); err != nil {
+				if err := service.shares.ReleaseUpload(request.Context(), reservation.shareID, reservation.expectedFileID, reservation.attemptID); err != nil {
+					slog.Error("release failed upload creation reservation", "error", err)
+				}
+			}
+		}
+		return
 	}
 	if terminated != nil {
 		tracked := &statusWriter{ResponseWriter: response, status: http.StatusOK}
@@ -154,34 +177,52 @@ func (service *Service) beforeCreate(hook tusd.HookEvent) (tusd.HTTPResponse, tu
 			return tusd.HTTPResponse{}, tusd.FileInfoChanges{}, tusd.NewError("upload_storage_error", "could not validate upload", http.StatusInternalServerError)
 		}
 	}
+	uploadID := uploadIDFor(attemptID)
+	if reservation, ok := hook.Context.Value(creationReservationKey{}).(*creationReservation); ok {
+		reservation.shareID = shareID
+		reservation.expectedFileID = expectedFileID
+		reservation.attemptID = attemptID
+		reservation.uploadID = uploadID
+		reservation.reserved = true
+	}
 
 	metadata := hook.Upload.MetaData
 	metadata["filename"] = filename
 	metadata["ownerId"] = strconv.FormatInt(user.ID, 10)
-	return tusd.HTTPResponse{}, tusd.FileInfoChanges{MetaData: metadata}, nil
+	return tusd.HTTPResponse{}, tusd.FileInfoChanges{ID: uploadID, MetaData: metadata}, nil
+}
+
+func (service *Service) beforeTerminate(hook tusd.HookEvent) (tusd.HTTPResponse, error) {
+	if hook.Upload.Offset >= hook.Upload.Size {
+		return tusd.HTTPResponse{}, tusd.NewError("completed_upload", "completed uploads cannot be terminated", http.StatusConflict)
+	}
+	return tusd.HTTPResponse{}, nil
 }
 
 func (service *Service) beforeFinish(hook tusd.HookEvent) (tusd.HTTPResponse, error) {
-	ownerID, err := strconv.ParseInt(hook.Upload.MetaData["ownerId"], 10, 64)
-	if err != nil {
-		return tusd.HTTPResponse{}, tusd.NewError("invalid_owner", "upload owner is invalid", http.StatusInternalServerError)
-	}
-	contentType := hook.Upload.MetaData["filetype"]
-	if contentType == "" {
-		contentType = "application/octet-stream"
-	}
-	err = service.shares.CompleteUpload(hook.Context, ownerID, hook.Upload.MetaData["shareId"], hook.Upload.MetaData["expectedFileId"], shares.CompletedFile{
-		ID:          hook.Upload.ID,
-		AttemptID:   hook.Upload.MetaData["uploadAttemptId"],
-		StorageKey:  hook.Upload.ID,
-		Name:        hook.Upload.MetaData["filename"],
-		ContentType: contentType,
-		SizeBytes:   hook.Upload.Size,
-	})
-	if err != nil {
+	if err := service.completeStoredUpload(hook.Context, hook.Upload); err != nil {
 		return tusd.HTTPResponse{}, tusd.NewError("metadata_storage_error", "could not save completed upload", http.StatusInternalServerError)
 	}
 	return tusd.HTTPResponse{}, nil
+}
+
+func (service *Service) completeStoredUpload(ctx context.Context, info tusd.FileInfo) error {
+	ownerID, err := strconv.ParseInt(info.MetaData["ownerId"], 10, 64)
+	if err != nil {
+		return fmt.Errorf("parse upload owner: %w", err)
+	}
+	contentType := info.MetaData["filetype"]
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+	return service.shares.CompleteUpload(ctx, ownerID, info.MetaData["shareId"], info.MetaData["expectedFileId"], shares.CompletedFile{
+		ID:          info.ID,
+		AttemptID:   info.MetaData["uploadAttemptId"],
+		StorageKey:  info.ID,
+		Name:        info.MetaData["filename"],
+		ContentType: contentType,
+		SizeBytes:   info.Size,
+	})
 }
 
 func (service *Service) ownsUpload(ctx context.Context, id string) bool {
@@ -203,38 +244,67 @@ func (service *Service) CleanupAbandoned(ctx context.Context) error {
 		return err
 	}
 	cutoff := time.Now().Add(-service.abandonedAge)
+	presentAttempts := make(map[string]struct{}, len(entries))
 	for _, entry := range entries {
-		stat, err := os.Stat(entry)
-		if err != nil || stat.ModTime().After(cutoff) {
-			continue
-		}
 		id := strings.TrimSuffix(filepath.Base(entry), ".info")
-		upload, err := service.store.GetUpload(ctx, id)
-		if err != nil {
-			continue
-		}
-		info, err := upload.GetInfo(ctx)
-		if err != nil || info.Offset >= info.Size {
-			continue
+		if upload, err := service.store.GetUpload(ctx, id); err == nil {
+			if info, err := upload.GetInfo(ctx); err == nil && info.MetaData["uploadAttemptId"] != "" {
+				presentAttempts[info.MetaData["uploadAttemptId"]] = struct{}{}
+			}
 		}
 		lock, err := service.locker.NewLock(id)
 		if err != nil || lock.Lock(ctx, func() {}) != nil {
 			continue
 		}
-		upload, err = service.store.GetUpload(ctx, id)
+		upload, err := service.store.GetUpload(ctx, id)
+		var info tusd.FileInfo
 		if err == nil {
 			info, err = upload.GetInfo(ctx)
 		}
-		if err != nil || info.Offset >= info.Size {
+		if err != nil {
 			_ = lock.Unlock()
 			continue
 		}
-		_ = service.shares.ReleaseUpload(ctx, info.MetaData["shareId"], info.MetaData["expectedFileId"], info.MetaData["uploadAttemptId"])
-		_ = os.Remove(filepath.Join(service.directory, id))
-		_ = os.Remove(entry)
+		attemptID := info.MetaData["uploadAttemptId"]
+		if attemptID != "" {
+			presentAttempts[attemptID] = struct{}{}
+		}
+		if info.Offset >= info.Size {
+			if info.MetaData["shareId"] != "" {
+				err = service.completeStoredUpload(ctx, info)
+			}
+			_ = lock.Unlock()
+			if err != nil {
+				return fmt.Errorf("reconcile completed upload %s: %w", id, err)
+			}
+			continue
+		}
+		stat, err := os.Stat(filepath.Join(service.directory, id))
+		if err != nil || stat.ModTime().After(cutoff) {
+			_ = lock.Unlock()
+			continue
+		}
+		terminatable, ok := upload.(tusd.TerminatableUpload)
+		if !ok {
+			_ = lock.Unlock()
+			return fmt.Errorf("upload %s cannot be terminated", id)
+		}
+		err = terminatable.Terminate(ctx)
 		_ = lock.Unlock()
+		if err != nil {
+			return fmt.Errorf("terminate abandoned upload %s: %w", id, err)
+		}
+		delete(presentAttempts, attemptID)
+		if err := service.shares.ReleaseUpload(ctx, info.MetaData["shareId"], info.MetaData["expectedFileId"], attemptID); err != nil {
+			slog.Error("release abandoned upload reservation", "upload", id, "error", err)
+		}
 	}
-	return nil
+	return service.shares.ReleaseOrphanedUploads(ctx, cutoff, presentAttempts)
+}
+
+func uploadIDFor(attemptID string) string {
+	id := sha256.Sum256([]byte(attemptID))
+	return base64.RawURLEncoding.EncodeToString(id[:])
 }
 
 func safeFilename(name string) string {

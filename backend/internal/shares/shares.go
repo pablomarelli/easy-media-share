@@ -190,7 +190,7 @@ func (service *Service) ReserveUpload(ctx context.Context, ownerID int64, shareI
 		return ErrConflict
 	}
 	if _, err := tx.ExecContext(ctx, `
-		UPDATE share_expected_files SET reserved_attempt_id = ?
+		UPDATE share_expected_files SET reserved_attempt_id = ?, reserved_at = unixepoch()
 		WHERE id = ? AND reserved_attempt_id IS NULL
 	`, attemptID, expectedFileID); err != nil {
 		return fmt.Errorf("reserve expected upload: %w", err)
@@ -203,11 +203,59 @@ func (service *Service) ReserveUpload(ctx context.Context, ownerID int64, shareI
 
 func (service *Service) ReleaseUpload(ctx context.Context, shareID, expectedFileID, attemptID string) error {
 	_, err := service.db.ExecContext(ctx, `
-		UPDATE share_expected_files SET reserved_attempt_id = NULL
+		UPDATE share_expected_files SET reserved_attempt_id = NULL, reserved_at = NULL
 		WHERE id = ? AND share_id = ? AND reserved_attempt_id = ? AND completed_file_id IS NULL
 	`, expectedFileID, shareID, attemptID)
 	if err != nil {
 		return fmt.Errorf("release expected upload: %w", err)
+	}
+	return nil
+}
+
+func (service *Service) ReleaseOrphanedUploads(ctx context.Context, before time.Time, presentAttempts map[string]struct{}) error {
+	tx, err := service.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin orphaned upload cleanup: %w", err)
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, reserved_attempt_id
+		FROM share_expected_files
+		WHERE completed_file_id IS NULL AND reserved_attempt_id IS NOT NULL
+		  AND reserved_at < ?
+	`, before.Unix())
+	if err != nil {
+		return fmt.Errorf("list orphaned uploads: %w", err)
+	}
+	var orphaned []string
+	for rows.Next() {
+		var expectedFileID, attemptID string
+		if err := rows.Scan(&expectedFileID, &attemptID); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan orphaned upload: %w", err)
+		}
+		if _, present := presentAttempts[attemptID]; !present {
+			orphaned = append(orphaned, expectedFileID)
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("close orphaned uploads: %w", err)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("list orphaned uploads: %w", err)
+	}
+	for _, expectedFileID := range orphaned {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE share_expected_files
+			SET reserved_attempt_id = NULL, reserved_at = NULL
+			WHERE id = ? AND completed_file_id IS NULL
+		`, expectedFileID); err != nil {
+			return fmt.Errorf("release orphaned upload: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit orphaned upload cleanup: %w", err)
 	}
 	return nil
 }

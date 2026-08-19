@@ -22,8 +22,8 @@ func TestOpenAppliesMigrationsIdempotently(t *testing.T) {
 		if err := db.QueryRow("SELECT COUNT(*) FROM schema_migrations").Scan(&migrations); err != nil {
 			t.Fatalf("count migrations: %v", err)
 		}
-		if migrations != 3 {
-			t.Fatalf("expected 3 migrations, got %d", migrations)
+		if migrations != 4 {
+			t.Fatalf("expected 4 migrations, got %d", migrations)
 		}
 
 		var status string

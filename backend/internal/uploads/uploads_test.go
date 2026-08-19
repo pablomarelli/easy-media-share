@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -152,6 +153,13 @@ func TestUploadReservesOneTusUploadPerManifestEntry(t *testing.T) {
 	if response.Code != http.StatusConflict {
 		t.Fatalf("expected duplicate reservation status %d, got %d: %s", http.StatusConflict, response.Code, response.Body.String())
 	}
+	var reserved sql.NullString
+	if err := db.QueryRow("SELECT reserved_attempt_id FROM share_expected_files WHERE id = ?", pending.ExpectedFiles[0].ID).Scan(&reserved); err != nil {
+		t.Fatalf("read original reservation: %v", err)
+	}
+	if !reserved.Valid {
+		t.Fatal("rejected duplicate released the original upload reservation")
+	}
 }
 
 func TestTerminatedUploadReleasesManifestReservation(t *testing.T) {
@@ -202,6 +210,78 @@ func TestCompletedUploadCannotBeTerminated(t *testing.T) {
 	}
 	if len(active.Files) != 1 {
 		t.Fatalf("expected completed file to remain available, got %#v", active.Files)
+	}
+}
+
+func TestCleanupReconcilesCompletedTusUpload(t *testing.T) {
+	db, service := testDatabaseAndUploadService(t, 1, 10)
+	shareService := shares.New(db, shares.Limits{MaxFileSize: 10, MaxBatchSize: 10, MaxFiles: 1})
+	pending, err := shareService.Create(context.Background(), 1, []shares.FileInput{{Name: "recover.txt", ContentType: "text/plain", SizeBytes: 1}})
+	if err != nil {
+		t.Fatalf("create pending share: %v", err)
+	}
+	handler := authenticatedHandler(service)
+	location := createManifestUpload(t, handler, 1, pending.ID, pending.ExpectedFiles[0].ID, "recover.txt", 1)
+	completeUpload(t, handler, location, "x")
+
+	if _, err := db.Exec("DELETE FROM files WHERE share_id = ?", pending.ID); err != nil {
+		t.Fatalf("remove persisted completion: %v", err)
+	}
+	if _, err := db.Exec("UPDATE shares SET status = ?, activated_at = NULL WHERE id = ?", shares.StatusPending, pending.ID); err != nil {
+		t.Fatalf("restore pending share state: %v", err)
+	}
+
+	if err := service.CleanupAbandoned(context.Background()); err != nil {
+		t.Fatalf("reconcile completed upload: %v", err)
+	}
+	active, err := shareService.GetOwner(context.Background(), 1, pending.ID)
+	if err != nil {
+		t.Fatalf("get reconciled share: %v", err)
+	}
+	if active.Status != shares.StatusActive || active.CompletedFiles != 1 {
+		t.Fatalf("completed upload was not reconciled: %#v", active)
+	}
+}
+
+func TestFailedTusCreationReleasesManifestReservation(t *testing.T) {
+	root := t.TempDir()
+	db, err := database.Open(context.Background(), filepath.Join(root, "app.db"))
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if _, err := db.Exec(`INSERT INTO users (id, external_id, username, email, display_name) VALUES (1, 'user-1', 'user', 'user@example.com', 'User')`); err != nil {
+		t.Fatalf("insert user: %v", err)
+	}
+	shareService := shares.New(db, shares.Limits{MaxFileSize: 10, MaxBatchSize: 10, MaxFiles: 1})
+	uploadDirectory := filepath.Join(root, "uploads")
+	service, err := uploads.New(uploadDirectory, uploads.Limits{MaxFileSize: 10, MaxDropSize: 10, MaxFilesPerDrop: 1, ChunkSize: 5}, time.Hour, shareService)
+	if err != nil {
+		t.Fatalf("create upload service: %v", err)
+	}
+	pending, err := shareService.Create(context.Background(), 1, []shares.FileInput{{Name: "retry.txt", ContentType: "text/plain", SizeBytes: 1}})
+	if err != nil {
+		t.Fatalf("create pending share: %v", err)
+	}
+	if err := os.Chmod(uploadDirectory, 0o500); err != nil {
+		t.Fatalf("make upload directory read-only: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(uploadDirectory, 0o700) })
+
+	request := manifestCreateRequest(pending.ID, pending.ExpectedFiles[0].ID, "retry.txt", 1)
+	request = request.WithContext(withUser(request.Context(), 1))
+	response := httptest.NewRecorder()
+	service.ServeHTTP(response, request)
+	if response.Code < http.StatusInternalServerError {
+		t.Fatalf("expected storage creation failure, got %d: %s", response.Code, response.Body.String())
+	}
+
+	var reserved sql.NullString
+	if err := db.QueryRow("SELECT reserved_attempt_id FROM share_expected_files WHERE id = ?", pending.ExpectedFiles[0].ID).Scan(&reserved); err != nil {
+		t.Fatalf("read reservation: %v", err)
+	}
+	if reserved.Valid {
+		t.Fatalf("failed tus creation left reservation %q", reserved.String)
 	}
 }
 

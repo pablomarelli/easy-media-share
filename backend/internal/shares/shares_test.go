@@ -6,6 +6,7 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/pablomarelli/easy-media-share/backend/internal/database"
 	"github.com/pablomarelli/easy-media-share/backend/internal/shares"
@@ -131,6 +132,48 @@ func TestExistingNonExpiringShareRemainsReadable(t *testing.T) {
 	}
 	if len(public.Files) != 1 || public.Files[0].Name != "existing.txt" {
 		t.Fatalf("expected existing attached file, got %#v", public.Files)
+	}
+}
+
+func TestOnlyMissingStaleUploadReservationsAreReleased(t *testing.T) {
+	db := openDatabase(t)
+	service := shares.New(db, shares.Limits{MaxFileSize: 10, MaxBatchSize: 20, MaxFiles: 2})
+	pending, err := service.Create(context.Background(), 1, []shares.FileInput{
+		{Name: "present.txt", SizeBytes: 1},
+		{Name: "missing.txt", SizeBytes: 1},
+	})
+	if err != nil {
+		t.Fatalf("create pending share: %v", err)
+	}
+	for index, attemptID := range []string{"present-attempt", "missing-attempt"} {
+		file := pending.ExpectedFiles[index]
+		if err := service.ReserveUpload(context.Background(), 1, pending.ID, file.ID, attemptID, file.Name, file.ContentType, file.SizeBytes); err != nil {
+			t.Fatalf("reserve upload: %v", err)
+		}
+	}
+	if _, err := db.Exec("UPDATE share_expected_files SET reserved_at = 1 WHERE share_id = ?", pending.ID); err != nil {
+		t.Fatalf("age reservations: %v", err)
+	}
+
+	if err := service.ReleaseOrphanedUploads(context.Background(), time.Now(), map[string]struct{}{"present-attempt": {}}); err != nil {
+		t.Fatalf("release orphaned uploads: %v", err)
+	}
+	rows, err := db.Query("SELECT original_name, reserved_attempt_id FROM share_expected_files WHERE share_id = ? ORDER BY position", pending.ID)
+	if err != nil {
+		t.Fatalf("read reservations: %v", err)
+	}
+	defer rows.Close()
+	reservations := make(map[string]sql.NullString)
+	for rows.Next() {
+		var name string
+		var attempt sql.NullString
+		if err := rows.Scan(&name, &attempt); err != nil {
+			t.Fatalf("scan reservation: %v", err)
+		}
+		reservations[name] = attempt
+	}
+	if !reservations["present.txt"].Valid || reservations["missing.txt"].Valid {
+		t.Fatalf("unexpected reservations after cleanup: %#v", reservations)
 	}
 }
 
