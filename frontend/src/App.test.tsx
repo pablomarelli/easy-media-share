@@ -1,9 +1,10 @@
-import { render, screen } from "@testing-library/react";
+import { cleanup, render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 
 afterEach(() => {
+  cleanup();
   vi.restoreAllMocks();
 });
 
@@ -44,6 +45,40 @@ describe("App", () => {
         name: "Reliable uploads, even when the connection is not.",
       }),
     ).toBeInTheDocument();
+  });
+
+  it("loads a public share without calling protected APIs", async () => {
+    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      Response.json({
+        title: "Shared files",
+        message: "",
+        expiresAt: 1787788800,
+        files: [
+          {
+            id: "file-1",
+            name: "photo.jpg",
+            contentType: "image/jpeg",
+            sizeBytes: 1024,
+          },
+        ],
+      }),
+    );
+
+    render(
+      <MemoryRouter initialEntries={["/s/public-token"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    expect(
+      await screen.findByRole("heading", { name: "Shared files" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("photo.jpg")).toBeInTheDocument();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch).toHaveBeenCalledWith(
+      "/api/public/shares/public-token",
+      expect.anything(),
+    );
   });
 });
 

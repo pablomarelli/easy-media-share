@@ -15,28 +15,41 @@ type healthResponse struct {
 	Version string `json:"version"`
 }
 
-func New(frontend fs.FS, version string, authenticate auth.Middleware, uploadHandler http.Handler, uploadConfig http.HandlerFunc) http.Handler {
+func New(frontend fs.FS, version string, authenticate auth.Middleware, uploadHandler http.Handler, uploadConfig http.HandlerFunc, shareHandler http.Handler) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/health", func(response http.ResponseWriter, _ *http.Request) {
 		response.Header().Set("Content-Type", "application/json")
 		response.Header().Set("Cache-Control", "no-store")
 		_ = json.NewEncoder(response).Encode(healthResponse{Status: "ok", Version: version})
 	})
+	mux.Handle("/api/public/shares/", shareHandler)
 	mux.Handle("/api/public/", http.NotFoundHandler())
 
 	protectedAPI := http.NewServeMux()
 	protectedAPI.HandleFunc("GET /api/me", currentUser)
 	protectedAPI.HandleFunc("GET /api/uploads/config", uploadConfig)
 	protectedAPI.Handle("/api/uploads/", uploadHandler)
+	protectedAPI.Handle("/api/shares", shareHandler)
+	protectedAPI.Handle("/api/shares/", shareHandler)
 	protectedAPI.Handle("/api/", http.NotFoundHandler())
 	mux.Handle("/api/", authenticate(protectedAPI))
 
 	spa := spaHandler(frontend)
 	mux.Handle("/assets/", spa)
-	mux.Handle("/s/", spa)
+	mux.Handle("/s/", publicPageHeaders(spa))
 	mux.Handle("/", authenticate(spa))
 
 	return mux
+}
+
+func publicPageHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		response.Header().Set("Cache-Control", "no-store")
+		response.Header().Set("Referrer-Policy", "no-referrer")
+		response.Header().Set("X-Content-Type-Options", "nosniff")
+		response.Header().Set("X-Robots-Tag", "noindex, nofollow")
+		next.ServeHTTP(response, request)
+	})
 }
 
 func currentUser(response http.ResponseWriter, request *http.Request) {

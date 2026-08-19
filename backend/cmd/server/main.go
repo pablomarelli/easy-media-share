@@ -16,6 +16,7 @@ import (
 	"github.com/pablomarelli/easy-media-share/backend/internal/config"
 	"github.com/pablomarelli/easy-media-share/backend/internal/database"
 	"github.com/pablomarelli/easy-media-share/backend/internal/httpserver"
+	"github.com/pablomarelli/easy-media-share/backend/internal/shares"
 	"github.com/pablomarelli/easy-media-share/backend/internal/uploads"
 	"github.com/pablomarelli/easy-media-share/backend/internal/users"
 )
@@ -52,12 +53,17 @@ func run() error {
 		}}
 	}
 	authenticate := auth.RequireUser(identityResolver, userRepository)
-	uploadService, err := uploads.New(db, cfg.UploadDir, uploads.Limits{
+	shareService := shares.New(db, shares.Limits{
+		MaxFileSize:  cfg.MaxFileSize,
+		MaxBatchSize: cfg.MaxDropSize,
+		MaxFiles:     cfg.MaxFilesPerDrop,
+	})
+	uploadService, err := uploads.New(cfg.UploadDir, uploads.Limits{
 		MaxFileSize:     cfg.MaxFileSize,
 		MaxDropSize:     cfg.MaxDropSize,
 		MaxFilesPerDrop: cfg.MaxFilesPerDrop,
 		ChunkSize:       cfg.UploadChunkSize,
-	}, cfg.AbandonedUploadAge)
+	}, cfg.AbandonedUploadAge, shareService)
 	if err != nil {
 		return err
 	}
@@ -69,7 +75,7 @@ func run() error {
 
 	server := &http.Server{
 		Addr:              cfg.Address,
-		Handler:           httpserver.New(frontend, version, authenticate, uploadService, uploadService.ConfigHandler),
+		Handler:           httpserver.New(frontend, version, authenticate, uploadService, uploadService.ConfigHandler, shares.NewHandler(shareService)),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 	}

@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { NavLink, Route, Routes } from "react-router";
+import { useEffect, useRef, useState } from "react";
+import { NavLink, Route, Routes, useLocation, useParams } from "react-router";
 import Uppy from "@uppy/core";
 import Dashboard from "@uppy/react/dashboard";
 import Tus from "@uppy/tus";
@@ -7,14 +7,30 @@ import "@uppy/core/css/style.min.css";
 import "@uppy/dashboard/css/style.min.css";
 import {
   getCurrentUser,
+  getPublicShare,
   getUploadConfig,
   type CurrentUser,
+  type OwnerShare,
+  type PublicShare,
   type UploadConfig,
 } from "./api";
+import {
+  prepareShareUpload,
+  publishedShareFor,
+  type ShareUploadMeta,
+} from "./shareUpload";
 
 type ServerStatus = "checking" | "online" | "offline";
 
 export function App() {
+  const location = useLocation();
+  if (location.pathname.startsWith("/s/")) {
+    return <PublicApp />;
+  }
+  return <OwnerApp />;
+}
+
+function OwnerApp() {
   const [serverStatus, setServerStatus] = useState<ServerStatus>("checking");
   const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null);
   const [uploadConfig, setUploadConfig] = useState<UploadConfig | null>(null);
@@ -154,11 +170,12 @@ function Home({
 }
 
 function UploadArea({ config }: { config: UploadConfig }) {
-  const [completed, setCompleted] = useState(0);
+  const [published, setPublished] = useState<OwnerShare | null>(null);
+  const [publishError, setPublishError] = useState(false);
+  const activeShareID = useRef<string | null>(null);
   const [uppy] = useState(() =>
-    new Uppy({
+    new Uppy<ShareUploadMeta, Record<string, never>>({
       autoProceed: false,
-      meta: { batchId: createBatchID() },
       restrictions: {
         maxFileSize: config.maxFileSize,
         maxTotalFileSize: config.maxDropSize,
@@ -172,9 +189,23 @@ function UploadArea({ config }: { config: UploadConfig }) {
   );
 
   useEffect(() => {
-    const onComplete = () => setCompleted(uppy.getFiles().length);
+    const prepare = async (fileIDs: string[]) => {
+      setPublished(null);
+      setPublishError(false);
+      activeShareID.current = await prepareShareUpload(uppy, fileIDs);
+    };
+    const onComplete = (result: {
+      successful?: readonly unknown[];
+      failed?: readonly unknown[];
+    }) => {
+      void publishedShareFor(result, activeShareID.current)
+        .then(setPublished)
+        .catch(() => setPublishError(true));
+    };
+    uppy.addPreProcessor(prepare);
     uppy.on("complete", onComplete);
     return () => {
+      uppy.removePreProcessor(prepare);
       uppy.off("complete", onComplete);
       uppy.destroy();
     };
@@ -189,20 +220,18 @@ function UploadArea({ config }: { config: UploadConfig }) {
         hideProgressDetails={false}
         note={`Up to ${config.maxFilesPerDrop} files per drop. Transfers can be paused and resumed.`}
       />
-      {completed > 0 && (
+      {published?.publicPath && (
         <p className="upload-complete" role="status">
-          {completed} {completed === 1 ? "file" : "files"} uploaded. Public
-          links arrive in Stage 4.
+          Share ready: <a href={published.publicPath}>{published.publicPath}</a>
+        </p>
+      )}
+      {publishError && (
+        <p className="upload-error" role="alert">
+          Upload completed, but the share link could not be loaded. Refresh to
+          check its status.
         </p>
       )}
     </section>
-  );
-}
-
-function createBatchID() {
-  return (
-    globalThis.crypto?.randomUUID?.() ??
-    `${Date.now()}-${Math.random().toString(16).slice(2)}`
   );
 }
 
@@ -218,6 +247,95 @@ function About() {
       </p>
     </section>
   );
+}
+
+function PublicApp() {
+  return (
+    <div className="app-shell public-shell">
+      <header className="topbar public-topbar">
+        <span className="brand">
+          <span className="brand-mark" aria-hidden="true">
+            EMS
+          </span>
+          <span>Easy Media Share</span>
+        </span>
+      </header>
+      <main>
+        <Routes>
+          <Route path="s/:token" element={<PublicSharePage />} />
+          <Route path="*" element={<PublicNotFound />} />
+        </Routes>
+      </main>
+    </div>
+  );
+}
+
+function PublicSharePage() {
+  const { token = "" } = useParams();
+  const [share, setShare] = useState<PublicShare | null>(null);
+  const [missing, setMissing] = useState(false);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setShare(null);
+    setMissing(false);
+    getPublicShare(token, controller.signal)
+      .then(setShare)
+      .catch((error: unknown) => {
+        if (!(error instanceof DOMException && error.name === "AbortError")) {
+          setMissing(true);
+        }
+      });
+    return () => controller.abort();
+  }, [token]);
+
+  if (missing) {
+    return <PublicNotFound />;
+  }
+  if (!share) {
+    return (
+      <section className="content-page" role="status">
+        Loading shared files...
+      </section>
+    );
+  }
+  return (
+    <section className="public-share">
+      <div className="eyebrow">Shared files</div>
+      <h1>{share.title}</h1>
+      {share.message && <p className="intro">{share.message}</p>}
+      <ul className="public-file-list">
+        {share.files.map((file) => (
+          <li key={file.id}>
+            <div>
+              <strong>{file.name}</strong>
+              <span>
+                {file.contentType} · {formatBytes(file.sizeBytes)}
+              </span>
+            </div>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+function PublicNotFound() {
+  return (
+    <section className="content-page">
+      <div className="eyebrow">404</div>
+      <h1>This share is not available.</h1>
+    </section>
+  );
+}
+
+function formatBytes(bytes: number) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  if (bytes < 1024 * 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+  }
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GiB`;
 }
 
 function NotFound() {

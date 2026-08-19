@@ -22,8 +22,28 @@ func TestOpenAppliesMigrationsIdempotently(t *testing.T) {
 		if err := db.QueryRow("SELECT COUNT(*) FROM schema_migrations").Scan(&migrations); err != nil {
 			t.Fatalf("count migrations: %v", err)
 		}
-		if migrations != 2 {
-			t.Fatalf("expected 2 migrations, got %d", migrations)
+		if migrations != 3 {
+			t.Fatalf("expected 3 migrations, got %d", migrations)
+		}
+
+		var status string
+		if err := db.QueryRow(`
+			SELECT type
+			FROM pragma_table_info('shares')
+			WHERE name = 'status'
+		`).Scan(&status); err != nil {
+			t.Fatalf("find shares status column: %v", err)
+		}
+		if status != "TEXT" {
+			t.Fatalf("expected shares status to be TEXT, got %q", status)
+		}
+
+		var manifestTable string
+		if err := db.QueryRow(`
+			SELECT name FROM sqlite_master
+			WHERE type = 'table' AND name = 'share_expected_files'
+		`).Scan(&manifestTable); err != nil {
+			t.Fatalf("find expected-file manifest table: %v", err)
 		}
 		if err := db.Close(); err != nil {
 			t.Fatalf("close database: %v", err)

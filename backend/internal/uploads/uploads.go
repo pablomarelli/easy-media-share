@@ -2,18 +2,19 @@ package uploads
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/pablomarelli/easy-media-share/backend/internal/auth"
+	"github.com/pablomarelli/easy-media-share/backend/internal/shares"
 	"github.com/tus/tusd/v2/pkg/filelocker"
 	"github.com/tus/tusd/v2/pkg/filestore"
 	tusd "github.com/tus/tusd/v2/pkg/handler"
@@ -29,17 +30,16 @@ type Limits struct {
 }
 
 type Service struct {
-	db           *sql.DB
 	directory    string
 	limits       Limits
 	abandonedAge time.Duration
+	shares       *shares.Service
 	store        filestore.FileStore
 	locker       filelocker.FileLocker
 	handler      http.Handler
-	createMu     sync.Mutex
 }
 
-func New(db *sql.DB, directory string, limits Limits, abandonedAge time.Duration) (*Service, error) {
+func New(directory string, limits Limits, abandonedAge time.Duration, shareService *shares.Service) (*Service, error) {
 	if err := os.MkdirAll(directory, 0o700); err != nil {
 		return nil, fmt.Errorf("create upload directory: %w", err)
 	}
@@ -53,10 +53,10 @@ func New(db *sql.DB, directory string, limits Limits, abandonedAge time.Duration
 	locker.UseIn(composer)
 
 	service := &Service{
-		db:           db,
 		directory:    directory,
 		limits:       limits,
 		abandonedAge: abandonedAge,
+		shares:       shareService,
 		store:        store,
 		locker:       locker,
 	}
@@ -79,14 +79,48 @@ func New(db *sql.DB, directory string, limits Limits, abandonedAge time.Duration
 }
 
 func (service *Service) ServeHTTP(response http.ResponseWriter, request *http.Request) {
+	var terminated *tusd.FileInfo
 	if request.Method != http.MethodPost && request.Method != http.MethodOptions {
 		id := strings.Trim(strings.TrimPrefix(request.URL.Path, BasePath), "/")
 		if id == "" || strings.Contains(id, "/") || !service.ownsUpload(request.Context(), id) {
 			http.NotFound(response, request)
 			return
 		}
+		if request.Method == http.MethodDelete {
+			upload, err := service.store.GetUpload(request.Context(), id)
+			if err == nil {
+				info, infoErr := upload.GetInfo(request.Context())
+				if infoErr == nil {
+					if info.Offset >= info.Size {
+						http.Error(response, "completed uploads cannot be terminated", http.StatusConflict)
+						return
+					}
+					terminated = &info
+				}
+			}
+		}
+	}
+	if terminated != nil {
+		tracked := &statusWriter{ResponseWriter: response, status: http.StatusOK}
+		service.handler.ServeHTTP(tracked, request)
+		if tracked.status == http.StatusNoContent {
+			if err := service.shares.ReleaseUpload(request.Context(), terminated.MetaData["shareId"], terminated.MetaData["expectedFileId"], terminated.MetaData["uploadAttemptId"]); err != nil {
+				slog.Error("release terminated upload reservation", "upload", terminated.ID, "error", err)
+			}
+		}
+		return
 	}
 	service.handler.ServeHTTP(response, request)
+}
+
+type statusWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (writer *statusWriter) WriteHeader(status int) {
+	writer.status = status
+	writer.ResponseWriter.WriteHeader(status)
 }
 
 func (service *Service) ConfigHandler(response http.ResponseWriter, _ *http.Request) {
@@ -102,19 +136,23 @@ func (service *Service) beforeCreate(hook tusd.HookEvent) (tusd.HTTPResponse, tu
 	}
 
 	filename := safeFilename(hook.Upload.MetaData["filename"])
-	batchID := hook.Upload.MetaData["batchId"]
-	if filename == "" || len(filename) > 255 || batchID == "" || len(batchID) > 100 {
-		return tusd.HTTPResponse{}, tusd.FileInfoChanges{}, tusd.NewError("invalid_metadata", "filename and batchId metadata are required", http.StatusBadRequest)
+	shareID := hook.Upload.MetaData["shareId"]
+	expectedFileID := hook.Upload.MetaData["expectedFileId"]
+	attemptID := hook.Upload.MetaData["uploadAttemptId"]
+	if filename == "" || len(filename) > 255 || shareID == "" || expectedFileID == "" || attemptID == "" {
+		return tusd.HTTPResponse{}, tusd.FileInfoChanges{}, tusd.NewError("invalid_metadata", "filename, shareId, expectedFileId, and uploadAttemptId metadata are required", http.StatusBadRequest)
 	}
-
-	service.createMu.Lock()
-	defer service.createMu.Unlock()
-	count, size, err := service.batchUsage(hook.Context, user.ID, batchID)
-	if err != nil {
-		return tusd.HTTPResponse{}, tusd.FileInfoChanges{}, tusd.NewError("upload_storage_error", "could not validate upload limits", http.StatusInternalServerError)
-	}
-	if count+1 > service.limits.MaxFilesPerDrop || size+hook.Upload.Size > service.limits.MaxDropSize {
-		return tusd.HTTPResponse{}, tusd.FileInfoChanges{}, tusd.NewError("drop_limit_exceeded", "upload exceeds drop limits", http.StatusRequestEntityTooLarge)
+	if err := service.shares.ReserveUpload(hook.Context, user.ID, shareID, expectedFileID, attemptID, filename, hook.Upload.MetaData["filetype"], hook.Upload.Size); err != nil {
+		switch {
+		case errors.Is(err, shares.ErrNotFound):
+			return tusd.HTTPResponse{}, tusd.FileInfoChanges{}, tusd.NewError("upload_not_found", "expected upload not found", http.StatusNotFound)
+		case errors.Is(err, shares.ErrConflict):
+			return tusd.HTTPResponse{}, tusd.FileInfoChanges{}, tusd.NewError("upload_conflict", "expected upload is already complete", http.StatusConflict)
+		case errors.Is(err, shares.ErrInvalid):
+			return tusd.HTTPResponse{}, tusd.FileInfoChanges{}, tusd.NewError("invalid_upload", "upload does not match the expected file", http.StatusBadRequest)
+		default:
+			return tusd.HTTPResponse{}, tusd.FileInfoChanges{}, tusd.NewError("upload_storage_error", "could not validate upload", http.StatusInternalServerError)
+		}
 	}
 
 	metadata := hook.Upload.MetaData
@@ -132,11 +170,14 @@ func (service *Service) beforeFinish(hook tusd.HookEvent) (tusd.HTTPResponse, er
 	if contentType == "" {
 		contentType = "application/octet-stream"
 	}
-	_, err = service.db.ExecContext(hook.Context, `
-		INSERT INTO files (id, owner_id, storage_key, original_name, content_type, size_bytes)
-		VALUES (?, ?, ?, ?, ?, ?)
-		ON CONFLICT(id) DO NOTHING
-	`, hook.Upload.ID, ownerID, hook.Upload.ID, hook.Upload.MetaData["filename"], contentType, hook.Upload.Size)
+	err = service.shares.CompleteUpload(hook.Context, ownerID, hook.Upload.MetaData["shareId"], hook.Upload.MetaData["expectedFileId"], shares.CompletedFile{
+		ID:          hook.Upload.ID,
+		AttemptID:   hook.Upload.MetaData["uploadAttemptId"],
+		StorageKey:  hook.Upload.ID,
+		Name:        hook.Upload.MetaData["filename"],
+		ContentType: contentType,
+		SizeBytes:   hook.Upload.Size,
+	})
 	if err != nil {
 		return tusd.HTTPResponse{}, tusd.NewError("metadata_storage_error", "could not save completed upload", http.StatusInternalServerError)
 	}
@@ -154,29 +195,6 @@ func (service *Service) ownsUpload(ctx context.Context, id string) bool {
 	}
 	info, err := upload.GetInfo(ctx)
 	return err == nil && info.MetaData["ownerId"] == strconv.FormatInt(user.ID, 10)
-}
-
-func (service *Service) batchUsage(ctx context.Context, ownerID int64, batchID string) (int, int64, error) {
-	entries, err := filepath.Glob(filepath.Join(service.directory, "*.info"))
-	if err != nil {
-		return 0, 0, err
-	}
-	owner := strconv.FormatInt(ownerID, 10)
-	var count int
-	var size int64
-	for _, entry := range entries {
-		id := strings.TrimSuffix(filepath.Base(entry), ".info")
-		upload, err := service.store.GetUpload(ctx, id)
-		if err != nil {
-			continue
-		}
-		info, err := upload.GetInfo(ctx)
-		if err == nil && info.MetaData["ownerId"] == owner && info.MetaData["batchId"] == batchID {
-			count++
-			size += info.Size
-		}
-	}
-	return count, size, nil
 }
 
 func (service *Service) CleanupAbandoned(ctx context.Context) error {
@@ -203,6 +221,15 @@ func (service *Service) CleanupAbandoned(ctx context.Context) error {
 		if err != nil || lock.Lock(ctx, func() {}) != nil {
 			continue
 		}
+		upload, err = service.store.GetUpload(ctx, id)
+		if err == nil {
+			info, err = upload.GetInfo(ctx)
+		}
+		if err != nil || info.Offset >= info.Size {
+			_ = lock.Unlock()
+			continue
+		}
+		_ = service.shares.ReleaseUpload(ctx, info.MetaData["shareId"], info.MetaData["expectedFileId"], info.MetaData["uploadAttemptId"])
 		_ = os.Remove(filepath.Join(service.directory, id))
 		_ = os.Remove(entry)
 		_ = lock.Unlock()

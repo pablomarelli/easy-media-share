@@ -31,3 +31,14 @@ func TestUploadLimitsMustBePositive(t *testing.T) {
 		t.Fatal("expected an invalid upload limit to be rejected")
 	}
 }
+
+func TestDefaultBatchAllowsOneHundredFiles(t *testing.T) {
+	t.Setenv("MAX_FILES_PER_DROP", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if cfg.MaxFilesPerDrop != 100 {
+		t.Fatalf("expected default batch limit 100, got %d", cfg.MaxFilesPerDrop)
+	}
+}

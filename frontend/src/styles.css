@@ -233,6 +233,55 @@ h1 {
   font-weight: 700;
 }
 
+.upload-complete a {
+  color: var(--orange);
+}
+
+.upload-error {
+  margin: 1rem 0 0;
+  color: #9a332b;
+  font-weight: 700;
+}
+
+.public-topbar {
+  grid-template-columns: 1fr;
+}
+
+.public-share {
+  padding: clamp(4rem, 9vw, 8rem) 0 5rem;
+}
+
+.public-share h1 {
+  font-size: clamp(3rem, 7vw, 6rem);
+}
+
+.public-file-list {
+  display: grid;
+  gap: 0;
+  margin: 4rem 0 0;
+  padding: 0;
+  border-top: 1px solid var(--line);
+  list-style: none;
+}
+
+.public-file-list li {
+  padding: 1.25rem 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.public-file-list strong,
+.public-file-list span {
+  display: block;
+}
+
+.public-file-list span {
+  margin-top: 0.35rem;
+  color: #647177;
+  font:
+    0.75rem/1.4 "Space Mono",
+    monospace;
+}
+
 .status-grid {
   display: grid;
   grid-template-columns: repeat(3, 1fr);

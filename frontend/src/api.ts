@@ -14,6 +14,41 @@ export type UploadConfig = {
   chunkSize: number;
 };
 
+export type ShareFileInput = {
+  name: string;
+  contentType: string;
+  sizeBytes: number;
+};
+
+export type ExpectedFile = ShareFileInput & {
+  id: string;
+  position: number;
+};
+
+export type OwnerShare = {
+  id: string;
+  status: "pending" | "active";
+  title: string;
+  message: string;
+  expiresAt: number | null;
+  files: ExpectedFile[];
+  completedFiles: number;
+  publicToken?: string;
+  publicPath?: string;
+};
+
+export type PublicShare = {
+  title: string;
+  message: string;
+  expiresAt: number | null;
+  files: Array<{
+    id: string;
+    name: string;
+    contentType: string;
+    sizeBytes: number;
+  }>;
+};
+
 export async function getCurrentUser(
   signal: AbortSignal,
 ): Promise<CurrentUser> {
@@ -42,4 +77,42 @@ export async function getUploadConfig(
   }
 
   return (await response.json()) as UploadConfig;
+}
+
+export async function createShare(
+  files: ShareFileInput[],
+): Promise<OwnerShare> {
+  const response = await fetch("/api/shares", {
+    method: "POST",
+    headers: { Accept: "application/json", "Content-Type": "application/json" },
+    body: JSON.stringify({ files }),
+  });
+  if (!response.ok) {
+    throw new Error(`Share creation failed with ${response.status}`);
+  }
+  return (await response.json()) as OwnerShare;
+}
+
+export async function getShare(id: string): Promise<OwnerShare> {
+  const response = await fetch(`/api/shares/${encodeURIComponent(id)}`, {
+    headers: { Accept: "application/json" },
+  });
+  if (!response.ok) {
+    throw new Error(`Share request failed with ${response.status}`);
+  }
+  return (await response.json()) as OwnerShare;
+}
+
+export async function getPublicShare(
+  token: string,
+  signal: AbortSignal,
+): Promise<PublicShare> {
+  const response = await fetch(
+    `/api/public/shares/${encodeURIComponent(token)}`,
+    { signal, headers: { Accept: "application/json" } },
+  );
+  if (!response.ok) {
+    throw new Error(`Public share request failed with ${response.status}`);
+  }
+  return (await response.json()) as PublicShare;
 }

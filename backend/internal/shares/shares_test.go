@@ -1,0 +1,150 @@
+package shares_test
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"path/filepath"
+	"testing"
+
+	"github.com/pablomarelli/easy-media-share/backend/internal/database"
+	"github.com/pablomarelli/easy-media-share/backend/internal/shares"
+)
+
+func TestShareActivatesOnlyAfterEveryExpectedFileCompletes(t *testing.T) {
+	db := openDatabase(t)
+	service := shares.New(db, shares.Limits{MaxFileSize: 10, MaxBatchSize: 20, MaxFiles: 2})
+
+	pending, err := service.Create(context.Background(), 1, []shares.FileInput{
+		{Name: "first.txt", ContentType: "text/plain", SizeBytes: 5},
+		{Name: "second.txt", ContentType: "text/plain", SizeBytes: 6},
+	})
+	if err != nil {
+		t.Fatalf("create pending share: %v", err)
+	}
+	if pending.Status != shares.StatusPending || pending.PublicPath != "" || len(pending.ExpectedFiles) != 2 {
+		t.Fatalf("unexpected pending share: %#v", pending)
+	}
+
+	if err := service.ReserveUpload(context.Background(), 1, pending.ID, pending.ExpectedFiles[0].ID, "upload-1", "first.txt", "text/plain", 5); err != nil {
+		t.Fatalf("reserve first upload: %v", err)
+	}
+	err = service.CompleteUpload(context.Background(), 1, pending.ID, pending.ExpectedFiles[0].ID, shares.CompletedFile{
+		ID: "upload-1", AttemptID: "upload-1", StorageKey: "upload-1", Name: "first.txt", ContentType: "text/plain", SizeBytes: 5,
+	})
+	if err != nil {
+		t.Fatalf("complete first upload: %v", err)
+	}
+	partiallyComplete, err := service.GetOwner(context.Background(), 1, pending.ID)
+	if err != nil {
+		t.Fatalf("get partially complete share: %v", err)
+	}
+	if partiallyComplete.Status != shares.StatusPending || partiallyComplete.CompletedFiles != 1 || partiallyComplete.PublicPath != "" {
+		t.Fatalf("share published before the batch completed: %#v", partiallyComplete)
+	}
+
+	if err := service.ReserveUpload(context.Background(), 1, pending.ID, pending.ExpectedFiles[1].ID, "upload-2", "second.txt", "text/plain", 6); err != nil {
+		t.Fatalf("reserve second upload: %v", err)
+	}
+	err = service.CompleteUpload(context.Background(), 1, pending.ID, pending.ExpectedFiles[1].ID, shares.CompletedFile{
+		ID: "upload-2", AttemptID: "upload-2", StorageKey: "upload-2", Name: "second.txt", ContentType: "text/plain", SizeBytes: 6,
+	})
+	if err != nil {
+		t.Fatalf("complete second upload: %v", err)
+	}
+	active, err := service.GetOwner(context.Background(), 1, pending.ID)
+	if err != nil {
+		t.Fatalf("get active share: %v", err)
+	}
+	if active.Status != shares.StatusActive || active.CompletedFiles != 2 || active.PublicPath == "" {
+		t.Fatalf("share did not publish after the batch completed: %#v", active)
+	}
+
+	public, err := service.GetPublic(context.Background(), active.PublicToken)
+	if err != nil {
+		t.Fatalf("get active public share: %v", err)
+	}
+	if len(public.Files) != 2 || public.Files[0].Name != "first.txt" || public.Files[1].Name != "second.txt" {
+		t.Fatalf("unexpected public files: %#v", public.Files)
+	}
+
+	if err := service.CompleteUpload(context.Background(), 1, pending.ID, pending.ExpectedFiles[1].ID, shares.CompletedFile{
+		ID: "upload-2", AttemptID: "upload-2", StorageKey: "upload-2", Name: "second.txt", ContentType: "text/plain", SizeBytes: 6,
+	}); err != nil {
+		t.Fatalf("repeat completion should be idempotent: %v", err)
+	}
+	var fileCount int
+	if err := db.QueryRow("SELECT COUNT(*) FROM files WHERE share_id = ?", pending.ID).Scan(&fileCount); err != nil {
+		t.Fatalf("count attached files: %v", err)
+	}
+	if fileCount != 2 {
+		t.Fatalf("expected two attached files after repeated completion, got %d", fileCount)
+	}
+}
+
+func TestAnotherOwnerCannotReadOrCompleteShare(t *testing.T) {
+	db := openDatabase(t)
+	service := shares.New(db, shares.Limits{MaxFileSize: 10, MaxBatchSize: 20, MaxFiles: 2})
+	pending, err := service.Create(context.Background(), 1, []shares.FileInput{{Name: "private.txt", SizeBytes: 5}})
+	if err != nil {
+		t.Fatalf("create pending share: %v", err)
+	}
+
+	if _, err := service.GetOwner(context.Background(), 2, pending.ID); !errors.Is(err, shares.ErrNotFound) {
+		t.Fatalf("expected concealed not found for another owner, got %v", err)
+	}
+	err = service.ReserveUpload(context.Background(), 2, pending.ID, pending.ExpectedFiles[0].ID, "stolen", "private.txt", "application/octet-stream", 5)
+	if !errors.Is(err, shares.ErrNotFound) {
+		t.Fatalf("expected concealed not found reserving another owner's share, got %v", err)
+	}
+}
+
+func TestExistingNonExpiringShareRemainsReadable(t *testing.T) {
+	db := openDatabase(t)
+	service := shares.New(db, shares.Limits{MaxFileSize: 10, MaxBatchSize: 20, MaxFiles: 2})
+	if _, err := db.Exec(`
+		INSERT INTO shares (id, owner_id, public_token, title, status, expires_at)
+		VALUES ('existing', 1, 'existing-token', 'Existing share', 'active', NULL)
+	`); err != nil {
+		t.Fatalf("insert existing share: %v", err)
+	}
+	if _, err := db.Exec(`
+		INSERT INTO files (id, owner_id, share_id, storage_key, original_name, content_type, size_bytes)
+		VALUES ('existing-file', 1, 'existing', 'existing-file', 'existing.txt', 'text/plain', 8)
+	`); err != nil {
+		t.Fatalf("insert existing file: %v", err)
+	}
+
+	owner, err := service.GetOwner(context.Background(), 1, "existing")
+	if err != nil {
+		t.Fatalf("get existing owner share: %v", err)
+	}
+	if owner.ExpiresAt != nil || owner.PublicPath == "" {
+		t.Fatalf("unexpected existing owner share: %#v", owner)
+	}
+	public, err := service.GetPublic(context.Background(), "existing-token")
+	if err != nil {
+		t.Fatalf("get existing public share: %v", err)
+	}
+	if public.ExpiresAt != nil {
+		t.Fatalf("expected non-expiring public share, got %#v", public.ExpiresAt)
+	}
+	if len(public.Files) != 1 || public.Files[0].Name != "existing.txt" {
+		t.Fatalf("expected existing attached file, got %#v", public.Files)
+	}
+}
+
+func openDatabase(t *testing.T) *sql.DB {
+	t.Helper()
+	db, err := database.Open(context.Background(), filepath.Join(t.TempDir(), "app.db"))
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	for id := int64(1); id <= 2; id++ {
+		if _, err := db.Exec(`INSERT INTO users (id, external_id, username, email, display_name) VALUES (?, ?, ?, ?, ?)`, id, id, "user", "user@example.com", "User"); err != nil {
+			t.Fatalf("insert user: %v", err)
+		}
+	}
+	return db
+}

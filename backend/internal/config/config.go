@@ -40,7 +40,7 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	maxFilesPerDrop, err := positiveInt("MAX_FILES_PER_DROP", 20)
+	maxFilesPerDrop, err := positiveInt("MAX_FILES_PER_DROP", 100)
 	if err != nil {
 		return Config{}, err
 	}

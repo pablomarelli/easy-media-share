@@ -9,18 +9,59 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/pablomarelli/easy-media-share/backend/internal/auth"
 	"github.com/pablomarelli/easy-media-share/backend/internal/database"
+	"github.com/pablomarelli/easy-media-share/backend/internal/shares"
 	"github.com/pablomarelli/easy-media-share/backend/internal/uploads"
 	"github.com/pablomarelli/easy-media-share/backend/internal/users"
 )
 
+func TestTusCompletionActivatesShareOnlyAfterEntireManifestCompletes(t *testing.T) {
+	db, uploadService := testDatabaseAndUploadService(t, 2, 20)
+	shareService := shares.New(db, shares.Limits{MaxFileSize: 10, MaxBatchSize: 20, MaxFiles: 2})
+	pending, err := shareService.Create(context.Background(), 1, []shares.FileInput{
+		{Name: "first.txt", ContentType: "text/plain", SizeBytes: 5},
+		{Name: "second.txt", ContentType: "text/plain", SizeBytes: 6},
+	})
+	if err != nil {
+		t.Fatalf("create pending share: %v", err)
+	}
+	handler := authenticatedHandler(uploadService)
+
+	first := createManifestUpload(t, handler, 1, pending.ID, pending.ExpectedFiles[0].ID, "first.txt", 5)
+	completeUpload(t, handler, first, "hello")
+	partial, err := shareService.GetOwner(context.Background(), 1, pending.ID)
+	if err != nil {
+		t.Fatalf("get partially completed share: %v", err)
+	}
+	if partial.Status != shares.StatusPending || partial.PublicPath != "" {
+		t.Fatalf("share published after only one upload: %#v", partial)
+	}
+
+	second := createManifestUpload(t, handler, 1, pending.ID, pending.ExpectedFiles[1].ID, "second.txt", 6)
+	completeUpload(t, handler, second, "second")
+	active, err := shareService.GetOwner(context.Background(), 1, pending.ID)
+	if err != nil {
+		t.Fatalf("get completed share: %v", err)
+	}
+	if active.Status != shares.StatusActive || active.PublicPath == "" {
+		t.Fatalf("share did not publish after every upload: %#v", active)
+	}
+}
+
 func TestCompletedUploadPersistsMetadata(t *testing.T) {
-	db, handler := testHandler(t, 2, 10)
-	location := createUpload(t, handler, 1, "hello.txt", "batch-1", 5)
+	db, service := testDatabaseAndUploadService(t, 2, 10)
+	shareService := shares.New(db, shares.Limits{MaxFileSize: 10, MaxBatchSize: 10, MaxFiles: 2})
+	pending, err := shareService.Create(context.Background(), 1, []shares.FileInput{{Name: "hello.txt", ContentType: "text/plain", SizeBytes: 5}})
+	if err != nil {
+		t.Fatalf("create pending share: %v", err)
+	}
+	handler := authenticatedHandler(service)
+	location := createManifestUpload(t, handler, 1, pending.ID, pending.ExpectedFiles[0].ID, "hello.txt", 5)
 	var filesBeforeCompletion int
 	if err := db.QueryRow("SELECT COUNT(*) FROM files").Scan(&filesBeforeCompletion); err != nil {
 		t.Fatalf("count incomplete files: %v", err)
@@ -42,7 +83,7 @@ func TestCompletedUploadPersistsMetadata(t *testing.T) {
 	var ownerID int64
 	var name, contentType string
 	var size int64
-	err := db.QueryRow("SELECT owner_id, original_name, content_type, size_bytes FROM files").Scan(&ownerID, &name, &contentType, &size)
+	err = db.QueryRow("SELECT owner_id, original_name, content_type, size_bytes FROM files").Scan(&ownerID, &name, &contentType, &size)
 	if err != nil {
 		t.Fatalf("read completed file: %v", err)
 	}
@@ -52,8 +93,14 @@ func TestCompletedUploadPersistsMetadata(t *testing.T) {
 }
 
 func TestUploadEnforcesOwnership(t *testing.T) {
-	_, handler := testHandler(t, 2, 10)
-	location := createUpload(t, handler, 1, "private.txt", "batch-1", 5)
+	db, service := testDatabaseAndUploadService(t, 2, 10)
+	shareService := shares.New(db, shares.Limits{MaxFileSize: 10, MaxBatchSize: 10, MaxFiles: 2})
+	pending, err := shareService.Create(context.Background(), 1, []shares.FileInput{{Name: "private.txt", ContentType: "text/plain", SizeBytes: 5}})
+	if err != nil {
+		t.Fatalf("create pending share: %v", err)
+	}
+	handler := authenticatedHandler(service)
+	location := createManifestUpload(t, handler, 1, pending.ID, pending.ExpectedFiles[0].ID, "private.txt", 5)
 
 	request := httptest.NewRequest(http.MethodHead, location, nil)
 	request = request.WithContext(withUser(request.Context(), 2))
@@ -65,16 +112,96 @@ func TestUploadEnforcesOwnership(t *testing.T) {
 	}
 }
 
-func TestUploadEnforcesDropCount(t *testing.T) {
-	_, handler := testHandler(t, 1, 10)
-	createUpload(t, handler, 1, "first.txt", "batch-1", 1)
+func TestUploadRejectsFileOutsideManifest(t *testing.T) {
+	db, service := testDatabaseAndUploadService(t, 1, 10)
+	shareService := shares.New(db, shares.Limits{MaxFileSize: 10, MaxBatchSize: 10, MaxFiles: 1})
+	pending, err := shareService.Create(context.Background(), 1, []shares.FileInput{{Name: "first.txt", ContentType: "text/plain", SizeBytes: 1}})
+	if err != nil {
+		t.Fatalf("create pending share: %v", err)
+	}
+	request := httptest.NewRequest(http.MethodPost, uploads.BasePath, nil)
+	request = request.WithContext(withUser(request.Context(), 1))
+	request.Header.Set("Tus-Resumable", "1.0.0")
+	request.Header.Set("Upload-Length", "1")
+	request.Header.Set("Upload-Metadata", strings.Join([]string{
+		metadata("filename", "second.txt"), metadata("filetype", "text/plain"),
+		metadata("shareId", pending.ID), metadata("expectedFileId", "not-in-manifest"),
+		metadata("uploadAttemptId", "outside-manifest-attempt"),
+	}, ","))
+	response := httptest.NewRecorder()
+	service.ServeHTTP(response, request)
+	if response.Code != http.StatusNotFound {
+		t.Fatalf("expected status %d, got %d: %s", http.StatusNotFound, response.Code, response.Body.String())
+	}
+}
 
-	request := newCreateRequest("second.txt", "batch-1", 1)
+func TestUploadReservesOneTusUploadPerManifestEntry(t *testing.T) {
+	db, service := testDatabaseAndUploadService(t, 1, 10)
+	shareService := shares.New(db, shares.Limits{MaxFileSize: 10, MaxBatchSize: 10, MaxFiles: 1})
+	pending, err := shareService.Create(context.Background(), 1, []shares.FileInput{{Name: "only.txt", ContentType: "text/plain", SizeBytes: 1}})
+	if err != nil {
+		t.Fatalf("create pending share: %v", err)
+	}
+	handler := authenticatedHandler(service)
+	createManifestUpload(t, handler, 1, pending.ID, pending.ExpectedFiles[0].ID, "only.txt", 1)
+
+	request := manifestCreateRequest(pending.ID, pending.ExpectedFiles[0].ID, "only.txt", 1)
 	request = request.WithContext(withUser(request.Context(), 1))
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
-	if response.Code != http.StatusRequestEntityTooLarge {
-		t.Fatalf("expected status %d, got %d: %s", http.StatusRequestEntityTooLarge, response.Code, response.Body.String())
+	if response.Code != http.StatusConflict {
+		t.Fatalf("expected duplicate reservation status %d, got %d: %s", http.StatusConflict, response.Code, response.Body.String())
+	}
+}
+
+func TestTerminatedUploadReleasesManifestReservation(t *testing.T) {
+	db, service := testDatabaseAndUploadService(t, 1, 10)
+	shareService := shares.New(db, shares.Limits{MaxFileSize: 10, MaxBatchSize: 10, MaxFiles: 1})
+	pending, err := shareService.Create(context.Background(), 1, []shares.FileInput{{Name: "retry.txt", ContentType: "text/plain", SizeBytes: 1}})
+	if err != nil {
+		t.Fatalf("create pending share: %v", err)
+	}
+	handler := authenticatedHandler(service)
+	location := createManifestUpload(t, handler, 1, pending.ID, pending.ExpectedFiles[0].ID, "retry.txt", 1)
+
+	request := httptest.NewRequest(http.MethodDelete, location, nil)
+	request = request.WithContext(withUser(request.Context(), 1))
+	request.Header.Set("Tus-Resumable", "1.0.0")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusNoContent {
+		t.Fatalf("expected termination status %d, got %d: %s", http.StatusNoContent, response.Code, response.Body.String())
+	}
+
+	createManifestUpload(t, handler, 1, pending.ID, pending.ExpectedFiles[0].ID, "retry.txt", 1)
+}
+
+func TestCompletedUploadCannotBeTerminated(t *testing.T) {
+	db, service := testDatabaseAndUploadService(t, 1, 10)
+	shareService := shares.New(db, shares.Limits{MaxFileSize: 10, MaxBatchSize: 10, MaxFiles: 1})
+	pending, err := shareService.Create(context.Background(), 1, []shares.FileInput{{Name: "complete.txt", ContentType: "text/plain", SizeBytes: 1}})
+	if err != nil {
+		t.Fatalf("create pending share: %v", err)
+	}
+	handler := authenticatedHandler(service)
+	location := createManifestUpload(t, handler, 1, pending.ID, pending.ExpectedFiles[0].ID, "complete.txt", 1)
+	completeUpload(t, handler, location, "x")
+
+	request := httptest.NewRequest(http.MethodDelete, location, nil)
+	request = request.WithContext(withUser(request.Context(), 1))
+	request.Header.Set("Tus-Resumable", "1.0.0")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusConflict {
+		t.Fatalf("expected completed upload termination status %d, got %d", http.StatusConflict, response.Code)
+	}
+
+	active, err := shareService.GetPublic(context.Background(), pendingToken(t, db, pending.ID))
+	if err != nil {
+		t.Fatalf("get active public share: %v", err)
+	}
+	if len(active.Files) != 1 {
+		t.Fatalf("expected completed file to remain available, got %#v", active.Files)
 	}
 }
 
@@ -135,12 +262,39 @@ func testService(t *testing.T, maxFiles int, maxDropSize int64) (*sql.DB, *uploa
 			t.Fatalf("insert user: %v", err)
 		}
 	}
-	service, err := uploads.New(db, filepath.Join(t.TempDir(), "uploads"), uploads.Limits{
+	shareService := shares.New(db, shares.Limits{MaxFileSize: 10, MaxBatchSize: maxDropSize, MaxFiles: maxFiles})
+	service, err := uploads.New(filepath.Join(t.TempDir(), "uploads"), uploads.Limits{
 		MaxFileSize:     10,
 		MaxDropSize:     maxDropSize,
 		MaxFilesPerDrop: maxFiles,
 		ChunkSize:       5,
-	}, time.Hour)
+	}, time.Hour, shareService)
+	if err != nil {
+		t.Fatalf("create upload service: %v", err)
+	}
+	return db, service
+}
+
+func testDatabaseAndUploadService(t *testing.T, maxFiles int, maxDropSize int64) (*sql.DB, *uploads.Service) {
+	t.Helper()
+	db, err := database.Open(context.Background(), filepath.Join(t.TempDir(), "app.db"))
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	for _, id := range []int64{1, 2} {
+		_, err = db.Exec(`INSERT INTO users (id, external_id, username, email, display_name) VALUES (?, ?, ?, ?, ?)`, id, "user-"+strconv.FormatInt(id, 10), "user", "user@example.com", "User")
+		if err != nil {
+			t.Fatalf("insert user: %v", err)
+		}
+	}
+	lifecycle := shares.New(db, shares.Limits{MaxFileSize: 10, MaxBatchSize: maxDropSize, MaxFiles: maxFiles})
+	service, err := uploads.New(filepath.Join(t.TempDir(), "uploads"), uploads.Limits{
+		MaxFileSize:     10,
+		MaxDropSize:     maxDropSize,
+		MaxFilesPerDrop: maxFiles,
+		ChunkSize:       5,
+	}, time.Hour, lifecycle)
 	if err != nil {
 		t.Fatalf("create upload service: %v", err)
 	}
@@ -159,6 +313,54 @@ func createUpload(t *testing.T, handler http.Handler, ownerID int64, filename, b
 	return response.Header().Get("Location")
 }
 
+func createManifestUpload(t *testing.T, handler http.Handler, ownerID int64, shareID, expectedFileID, filename string, size int64) string {
+	t.Helper()
+	request := manifestCreateRequest(shareID, expectedFileID, filename, size)
+	request = request.WithContext(withUser(request.Context(), ownerID))
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusCreated {
+		t.Fatalf("expected upload creation status %d, got %d: %s", http.StatusCreated, response.Code, response.Body.String())
+	}
+	return response.Header().Get("Location")
+}
+
+func manifestCreateRequest(shareID, expectedFileID, filename string, size int64) *http.Request {
+	request := httptest.NewRequest(http.MethodPost, uploads.BasePath, nil)
+	request.Header.Set("Tus-Resumable", "1.0.0")
+	request.Header.Set("Upload-Length", strconv.FormatInt(size, 10))
+	request.Header.Set("Upload-Metadata", strings.Join([]string{
+		metadata("filename", filename),
+		metadata("filetype", "text/plain"),
+		metadata("shareId", shareID),
+		metadata("expectedFileId", expectedFileID),
+		metadata("uploadAttemptId", expectedFileID+"-attempt"),
+	}, ","))
+	return request
+}
+
+func completeUpload(t *testing.T, handler http.Handler, location, contents string) {
+	t.Helper()
+	request := httptest.NewRequest(http.MethodPatch, location, bytes.NewBufferString(contents))
+	request.Header.Set("Tus-Resumable", "1.0.0")
+	request.Header.Set("Upload-Offset", "0")
+	request.Header.Set("Content-Type", "application/offset+octet-stream")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusNoContent {
+		t.Fatalf("expected completed upload status %d, got %d: %s", http.StatusNoContent, response.Code, response.Body.String())
+	}
+}
+
+func authenticatedHandler(service *uploads.Service) http.Handler {
+	return http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		if _, ok := auth.UserFromContext(request.Context()); !ok {
+			request = request.WithContext(withUser(request.Context(), 1))
+		}
+		service.ServeHTTP(response, request)
+	})
+}
+
 func newCreateRequest(filename, batchID string, size int64) *http.Request {
 	request := httptest.NewRequest(http.MethodPost, uploads.BasePath, nil)
 	request.Header.Set("Tus-Resumable", "1.0.0")
@@ -169,6 +371,15 @@ func newCreateRequest(filename, batchID string, size int64) *http.Request {
 
 func metadata(key, value string) string {
 	return key + " " + base64.StdEncoding.EncodeToString([]byte(value))
+}
+
+func pendingToken(t *testing.T, db *sql.DB, shareID string) string {
+	t.Helper()
+	var token string
+	if err := db.QueryRow("SELECT public_token FROM shares WHERE id = ?", shareID).Scan(&token); err != nil {
+		t.Fatalf("get share token: %v", err)
+	}
+	return token
 }
 
 func withUser(ctx context.Context, id int64) context.Context {

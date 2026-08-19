@@ -54,7 +54,7 @@ Development auth refuses to start unless `ALLOW_INSECURE_DEV_AUTH=true` is also 
 | `UPLOAD_DIR` | `../data/uploads` | Resumable upload storage directory |
 | `MAX_FILE_SIZE` | `5368709120` | Maximum bytes per file |
 | `MAX_DROP_SIZE` | `21474836480` | Maximum aggregate bytes per upload batch |
-| `MAX_FILES_PER_DROP` | `20` | Maximum files per upload batch |
+| `MAX_FILES_PER_DROP` | `100` | Maximum files per upload batch |
 | `UPLOAD_CHUNK_SIZE` | `5242880` | Bytes sent in each upload request |
 | `ABANDONED_UPLOAD_AGE` | `24h` | Age after which incomplete uploads are removed |
 | `AUTH_MODE` | `authentik` | `authentik` or `development` |
