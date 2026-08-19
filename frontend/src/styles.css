@@ -196,43 +196,41 @@ h1 {
   line-height: 1.55;
 }
 
-.drop-preview {
-  display: flex;
-  align-items: center;
-  gap: 1.25rem;
+.upload-area,
+.upload-loading {
   margin: clamp(3rem, 7vw, 6rem) 0;
-  padding: clamp(1.5rem, 4vw, 2.5rem);
+}
+
+.upload-loading {
+  padding: 2.5rem;
   border: 2px dashed rgba(17, 26, 33, 0.32);
   border-radius: 18px;
+  color: #66747a;
   background: rgba(255, 255, 255, 0.35);
 }
 
-.drop-preview__icon {
-  display: grid;
-  flex: 0 0 64px;
-  height: 64px;
-  place-items: center;
-  color: white;
-  background: var(--orange);
+.upload-area .uppy-Dashboard-inner {
+  width: 100% !important;
+  max-width: none;
+  border: 2px dashed rgba(17, 26, 33, 0.32);
   border-radius: 18px;
-  font:
-    400 2rem/1 "Space Mono",
-    monospace;
-  transform: rotate(3deg);
+  background: rgba(255, 255, 255, 0.45);
 }
 
-.drop-preview strong,
-.drop-preview span {
-  display: block;
+.upload-area .uppy-Dashboard-dropFilesHereHint {
+  border-color: var(--orange);
 }
 
-.drop-preview strong {
-  margin-bottom: 0.35rem;
-  font-size: 1.1rem;
+.upload-area .uppy-Dashboard-browse,
+.upload-area .uppy-DashboardContent-back,
+.upload-area .uppy-DashboardContent-addMore {
+  color: var(--orange);
 }
 
-.drop-preview span {
-  color: #66747a;
+.upload-complete {
+  margin: 1rem 0 0;
+  color: #4d792f;
+  font-weight: 700;
 }
 
 .status-grid {
@@ -313,8 +311,8 @@ h1 {
     padding-top: 4rem;
   }
 
-  .drop-preview {
-    align-items: flex-start;
+  .upload-area .uppy-Dashboard-inner {
+    min-height: 320px;
   }
 
   .status-grid {

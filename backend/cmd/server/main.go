@@ -16,6 +16,7 @@ import (
 	"github.com/pablomarelli/easy-media-share/backend/internal/config"
 	"github.com/pablomarelli/easy-media-share/backend/internal/database"
 	"github.com/pablomarelli/easy-media-share/backend/internal/httpserver"
+	"github.com/pablomarelli/easy-media-share/backend/internal/uploads"
 	"github.com/pablomarelli/easy-media-share/backend/internal/users"
 )
 
@@ -51,6 +52,15 @@ func run() error {
 		}}
 	}
 	authenticate := auth.RequireUser(identityResolver, userRepository)
+	uploadService, err := uploads.New(db, cfg.UploadDir, uploads.Limits{
+		MaxFileSize:     cfg.MaxFileSize,
+		MaxDropSize:     cfg.MaxDropSize,
+		MaxFilesPerDrop: cfg.MaxFilesPerDrop,
+		ChunkSize:       cfg.UploadChunkSize,
+	}, cfg.AbandonedUploadAge)
+	if err != nil {
+		return err
+	}
 
 	frontend := os.DirFS(cfg.FrontendDir)
 	if _, err := fs.Stat(frontend, "index.html"); err != nil {
@@ -59,15 +69,14 @@ func run() error {
 
 	server := &http.Server{
 		Addr:              cfg.Address,
-		Handler:           httpserver.New(frontend, version, authenticate),
+		Handler:           httpserver.New(frontend, version, authenticate, uploadService, uploadService.ConfigHandler),
 		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	go cleanupUploads(ctx, uploadService, cfg.AbandonedUploadAge)
 
 	result := make(chan error, 1)
 	go func() {
@@ -88,4 +97,22 @@ func run() error {
 	defer cancel()
 
 	return server.Shutdown(shutdownContext)
+}
+
+func cleanupUploads(ctx context.Context, service *uploads.Service, interval time.Duration) {
+	if err := service.CleanupAbandoned(ctx); err != nil {
+		slog.Error("clean abandoned uploads", "error", err)
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := service.CleanupAbandoned(ctx); err != nil {
+				slog.Error("clean abandoned uploads", "error", err)
+			}
+		}
+	}
 }

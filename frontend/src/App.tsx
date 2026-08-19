@@ -1,19 +1,34 @@
 import { useEffect, useState } from "react";
 import { NavLink, Route, Routes } from "react-router";
-import { getCurrentUser, type CurrentUser } from "./api";
+import Uppy from "@uppy/core";
+import Dashboard from "@uppy/react/dashboard";
+import Tus from "@uppy/tus";
+import "@uppy/core/css/style.min.css";
+import "@uppy/dashboard/css/style.min.css";
+import {
+  getCurrentUser,
+  getUploadConfig,
+  type CurrentUser,
+  type UploadConfig,
+} from "./api";
 
 type ServerStatus = "checking" | "online" | "offline";
 
 export function App() {
   const [serverStatus, setServerStatus] = useState<ServerStatus>("checking");
   const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null);
+  const [uploadConfig, setUploadConfig] = useState<UploadConfig | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
 
-    getCurrentUser(controller.signal)
-      .then((user) => {
+    Promise.all([
+      getCurrentUser(controller.signal),
+      getUploadConfig(controller.signal),
+    ])
+      .then(([user, config]) => {
         setCurrentUser(user);
+        setUploadConfig(config);
         setServerStatus("online");
       })
       .catch((error: unknown) => {
@@ -57,7 +72,12 @@ export function App() {
 
       <main>
         <Routes>
-          <Route index element={<Dashboard currentUser={currentUser} />} />
+          <Route
+            index
+            element={
+              <Home currentUser={currentUser} uploadConfig={uploadConfig} />
+            }
+          />
           <Route path="about" element={<About />} />
           <Route path="*" element={<NotFound />} />
         </Routes>
@@ -80,7 +100,13 @@ function UserBadge({ user }: { user: CurrentUser }) {
   );
 }
 
-function Dashboard({ currentUser }: { currentUser: CurrentUser | null }) {
+function Home({
+  currentUser,
+  uploadConfig,
+}: {
+  currentUser: CurrentUser | null;
+  uploadConfig: UploadConfig | null;
+}) {
   return (
     <section className="dashboard">
       <div className="eyebrow">
@@ -94,15 +120,13 @@ function Dashboard({ currentUser }: { currentUser: CurrentUser | null }) {
         from your homelab.
       </p>
 
-      <div className="drop-preview" aria-label="Upload area preview">
-        <div className="drop-preview__icon" aria-hidden="true">
-          +
+      {uploadConfig ? (
+        <UploadArea config={uploadConfig} />
+      ) : (
+        <div className="upload-loading" role="status">
+          Preparing secure uploads...
         </div>
-        <div>
-          <strong>Upload workflow arrives in Stage 3</strong>
-          <span>The application shell and API connection are ready.</span>
-        </div>
-      </div>
+      )}
 
       <div className="status-grid">
         <article>
@@ -129,15 +153,68 @@ function Dashboard({ currentUser }: { currentUser: CurrentUser | null }) {
   );
 }
 
+function UploadArea({ config }: { config: UploadConfig }) {
+  const [completed, setCompleted] = useState(0);
+  const [uppy] = useState(() =>
+    new Uppy({
+      autoProceed: false,
+      meta: { batchId: createBatchID() },
+      restrictions: {
+        maxFileSize: config.maxFileSize,
+        maxTotalFileSize: config.maxDropSize,
+        maxNumberOfFiles: config.maxFilesPerDrop,
+      },
+    }).use(Tus, {
+      endpoint: "/api/uploads/",
+      chunkSize: config.chunkSize,
+      retryDelays: [0, 1000, 3000, 5000, 10000],
+    }),
+  );
+
+  useEffect(() => {
+    const onComplete = () => setCompleted(uppy.getFiles().length);
+    uppy.on("complete", onComplete);
+    return () => {
+      uppy.off("complete", onComplete);
+      uppy.destroy();
+    };
+  }, [uppy]);
+
+  return (
+    <section className="upload-area" aria-label="Upload files">
+      <Dashboard
+        uppy={uppy}
+        height={360}
+        proudlyDisplayPoweredByUppy={false}
+        hideProgressDetails={false}
+        note={`Up to ${config.maxFilesPerDrop} files per drop. Transfers can be paused and resumed.`}
+      />
+      {completed > 0 && (
+        <p className="upload-complete" role="status">
+          {completed} {completed === 1 ? "file" : "files"} uploaded. Public
+          links arrive in Stage 4.
+        </p>
+      )}
+    </section>
+  );
+}
+
+function createBatchID() {
+  return (
+    globalThis.crypto?.randomUUID?.() ??
+    `${Date.now()}-${Math.random().toString(16).slice(2)}`
+  );
+}
+
 function About() {
   return (
     <section className="content-page">
-      <div className="eyebrow">Stage 2</div>
-      <h1>Identity at the edge, ownership in the application.</h1>
+      <div className="eyebrow">Stage 3</div>
+      <h1>Reliable uploads, even when the connection is not.</h1>
       <p>
-        Authentik owns the login session. Easy Media Share validates the
-        forwarded identity and keeps its own user and ownership records in
-        SQLite.
+        Easy Media Share sends files in resumable chunks, keeps completed data
+        on your filesystem, and records ownership in SQLite. Authentication
+        remains at the edge with Authentik.
       </p>
     </section>
   );

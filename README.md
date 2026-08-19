@@ -51,6 +51,12 @@ Development auth refuses to start unless `ALLOW_INSECURE_DEV_AUTH=true` is also 
 | `ADDR` | `:8080` | HTTP listen address |
 | `FRONTEND_DIR` | `../frontend/dist` | Compiled SPA directory |
 | `DATABASE_PATH` | `../data/app.db` | SQLite database path |
+| `UPLOAD_DIR` | `../data/uploads` | Resumable upload storage directory |
+| `MAX_FILE_SIZE` | `5368709120` | Maximum bytes per file |
+| `MAX_DROP_SIZE` | `21474836480` | Maximum aggregate bytes per upload batch |
+| `MAX_FILES_PER_DROP` | `20` | Maximum files per upload batch |
+| `UPLOAD_CHUNK_SIZE` | `5242880` | Bytes sent in each upload request |
+| `ABANDONED_UPLOAD_AGE` | `24h` | Age after which incomplete uploads are removed |
 | `AUTH_MODE` | `authentik` | `authentik` or `development` |
 | `ALLOW_INSECURE_DEV_AUTH` | unset | Required safety switch for development auth |
 | `DEV_USER_ID` | `local-development-user` | Development identity subject |
@@ -78,6 +84,6 @@ Then open `http://localhost:8080` or request `http://localhost:8080/api/health`.
 
 ## Current Scope
 
-Stage 2 provides SQLite migrations, Authentik identity validation, development-only local identity,
-user provisioning, protected management routes, and explicit public route boundaries. Uploads and
-public sharing are implemented in later stages.
+Stage 3 provides authenticated, resumable multi-file uploads with Uppy and tus. Upload limits are
+enforced in the browser and backend, completed file metadata is stored in SQLite, and abandoned
+uploads are cleaned from persistent storage. Public links and share management arrive in Stage 4.

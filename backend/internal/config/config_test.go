@@ -23,3 +23,11 @@ func TestAuthentikIsTheSecureDefault(t *testing.T) {
 		t.Fatalf("expected auth mode %q, got %q", AuthModeAuthentik, cfg.AuthMode)
 	}
 }
+
+func TestUploadLimitsMustBePositive(t *testing.T) {
+	t.Setenv("MAX_FILE_SIZE", "0")
+
+	if _, err := Load(); err == nil {
+		t.Fatal("expected an invalid upload limit to be rejected")
+	}
+}

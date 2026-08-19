@@ -9,7 +9,7 @@ afterEach(() => {
 
 describe("App", () => {
   it("renders the dashboard and reports a healthy server", async () => {
-    vi.spyOn(globalThis, "fetch").mockResolvedValue(userResponse());
+    mockAPI();
 
     render(
       <MemoryRouter>
@@ -27,10 +27,11 @@ describe("App", () => {
     expect(
       screen.getByText("Signed in as Local Developer"),
     ).toBeInTheDocument();
+    expect(await screen.findByLabelText("Upload files")).toBeInTheDocument();
   });
 
   it("renders a client-side route", () => {
-    vi.spyOn(globalThis, "fetch").mockResolvedValue(userResponse());
+    mockAPI();
 
     render(
       <MemoryRouter initialEntries={["/about"]}>
@@ -40,7 +41,7 @@ describe("App", () => {
 
     expect(
       screen.getByRole("heading", {
-        name: "Identity at the edge, ownership in the application.",
+        name: "Reliable uploads, even when the connection is not.",
       }),
     ).toBeInTheDocument();
   });
@@ -54,5 +55,22 @@ function userResponse(): Response {
     displayName: "Local Developer",
     createdAt: "2026-08-04T00:00:00Z",
     lastSeenAt: "2026-08-04T00:00:00Z",
+  });
+}
+
+function mockAPI() {
+  vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+    const url = String(input);
+    if (url.endsWith("/api/uploads/config")) {
+      return Promise.resolve(
+        Response.json({
+          maxFileSize: 1024,
+          maxDropSize: 2048,
+          maxFilesPerDrop: 2,
+          chunkSize: 512,
+        }),
+      );
+    }
+    return Promise.resolve(userResponse());
   });
 }

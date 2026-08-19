@@ -15,7 +15,7 @@ type healthResponse struct {
 	Version string `json:"version"`
 }
 
-func New(frontend fs.FS, version string, authenticate auth.Middleware) http.Handler {
+func New(frontend fs.FS, version string, authenticate auth.Middleware, uploadHandler http.Handler, uploadConfig http.HandlerFunc) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/health", func(response http.ResponseWriter, _ *http.Request) {
 		response.Header().Set("Content-Type", "application/json")
@@ -26,6 +26,8 @@ func New(frontend fs.FS, version string, authenticate auth.Middleware) http.Hand
 
 	protectedAPI := http.NewServeMux()
 	protectedAPI.HandleFunc("GET /api/me", currentUser)
+	protectedAPI.HandleFunc("GET /api/uploads/config", uploadConfig)
+	protectedAPI.Handle("/api/uploads/", uploadHandler)
 	protectedAPI.Handle("/api/", http.NotFoundHandler())
 	mux.Handle("/api/", authenticate(protectedAPI))
 

@@ -89,7 +89,7 @@ func TestCurrentUser(t *testing.T) {
 func TestManagementRoutesRequireAuthentication(t *testing.T) {
 	t.Parallel()
 
-	server := httpserver.New(testFrontend(), "test", auth.RequireUser(auth.AuthentikResolver{}, provisionerStub{}))
+	server := httpserver.New(testFrontend(), "test", auth.RequireUser(auth.AuthentikResolver{}, provisionerStub{}), http.NotFoundHandler(), emptyJSON)
 	response := request(t, server, http.MethodGet, "/api/me", "application/json")
 	defer response.Body.Close()
 
@@ -101,7 +101,7 @@ func TestManagementRoutesRequireAuthentication(t *testing.T) {
 func TestPublicShareRoutesDoNotRequireAuthentication(t *testing.T) {
 	t.Parallel()
 
-	server := httpserver.New(testFrontend(), "test", auth.RequireUser(auth.AuthentikResolver{}, provisionerStub{}))
+	server := httpserver.New(testFrontend(), "test", auth.RequireUser(auth.AuthentikResolver{}, provisionerStub{}), http.NotFoundHandler(), emptyJSON)
 	response := request(t, server, http.MethodGet, "/s/public-token", "text/html")
 	defer response.Body.Close()
 
@@ -117,7 +117,12 @@ func testServer() http.Handler {
 		Email:       "developer@localhost",
 		DisplayName: "Local Developer",
 	}}
-	return httpserver.New(testFrontend(), "test", auth.RequireUser(resolver, provisionerStub{}))
+	return httpserver.New(testFrontend(), "test", auth.RequireUser(resolver, provisionerStub{}), http.NotFoundHandler(), emptyJSON)
+}
+
+func emptyJSON(response http.ResponseWriter, _ *http.Request) {
+	response.Header().Set("Content-Type", "application/json")
+	_, _ = response.Write([]byte("{}"))
 }
 
 func testFrontend() fstest.MapFS {

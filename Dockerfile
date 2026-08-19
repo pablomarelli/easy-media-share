@@ -32,7 +32,8 @@ COPY --from=frontend-build /src/frontend/dist/ /app/public/
 
 ENV ADDR=:8080 \
     FRONTEND_DIR=/app/public \
-    DATABASE_PATH=/data/app.db
+    DATABASE_PATH=/data/app.db \
+    UPLOAD_DIR=/data/uploads
 
 USER app
 EXPOSE 8080
