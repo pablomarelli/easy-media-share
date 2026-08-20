@@ -116,3 +116,7 @@ export async function getPublicShare(
   }
   return (await response.json()) as PublicShare;
 }
+
+export function publicFileURL(token: string, fileID: string): string {
+  return `/api/public/shares/${encodeURIComponent(token)}/files/${encodeURIComponent(fileID)}`;
+}

@@ -75,7 +75,7 @@ func run() error {
 
 	server := &http.Server{
 		Addr:              cfg.Address,
-		Handler:           httpserver.New(frontend, version, authenticate, uploadService, uploadService.ConfigHandler, shares.NewHandler(shareService)),
+		Handler:           httpserver.New(frontend, version, authenticate, uploadService, uploadService.ConfigHandler, shares.NewHandler(shareService, cfg.UploadDir)),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 	}

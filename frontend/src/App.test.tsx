@@ -73,7 +73,10 @@ describe("App", () => {
     expect(
       await screen.findByRole("heading", { name: "Shared files" }),
     ).toBeInTheDocument();
-    expect(screen.getByText("photo.jpg")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "photo.jpg" })).toHaveAttribute(
+      "href",
+      "/api/public/shares/public-token/files/file-1",
+    );
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(fetch).toHaveBeenCalledWith(
       "/api/public/shares/public-token",

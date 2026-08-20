@@ -9,6 +9,7 @@ import {
   getCurrentUser,
   getPublicShare,
   getUploadConfig,
+  publicFileURL,
   type CurrentUser,
   type OwnerShare,
   type PublicShare,
@@ -307,12 +308,12 @@ function PublicSharePage() {
       <ul className="public-file-list">
         {share.files.map((file) => (
           <li key={file.id}>
-            <div>
+            <a href={publicFileURL(token, file.id)} aria-label={file.name}>
               <strong>{file.name}</strong>
               <span>
                 {file.contentType} · {formatBytes(file.sizeBytes)}
               </span>
-            </div>
+            </a>
           </li>
         ))}
       </ul>

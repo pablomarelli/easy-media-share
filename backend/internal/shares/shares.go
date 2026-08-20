@@ -71,6 +71,14 @@ type PublicFile struct {
 	SizeBytes   int64  `json:"sizeBytes"`
 }
 
+type PublicDownload struct {
+	ID          string
+	StorageKey  string
+	Name        string
+	ContentType string
+	SizeBytes   int64
+}
+
 type PublicShare struct {
 	Title     string       `json:"title"`
 	Message   string       `json:"message"`
@@ -417,6 +425,25 @@ func (service *Service) GetPublic(ctx context.Context, token string) (PublicShar
 	return share, rows.Err()
 }
 
+func (service *Service) GetPublicFile(ctx context.Context, token, fileID string) (PublicDownload, error) {
+	var file PublicDownload
+	err := service.db.QueryRowContext(ctx, `
+		SELECT files.id, files.storage_key, files.original_name, files.content_type, files.size_bytes
+		FROM files
+		JOIN shares ON shares.id = files.share_id
+		WHERE shares.public_token = ? AND files.id = ?
+		  AND shares.status = ? AND shares.deleted_at IS NULL
+		  AND (shares.expires_at IS NULL OR shares.expires_at > unixepoch())
+	`, token, fileID, StatusActive).Scan(&file.ID, &file.StorageKey, &file.Name, &file.ContentType, &file.SizeBytes)
+	if errors.Is(err, sql.ErrNoRows) {
+		return PublicDownload{}, ErrNotFound
+	}
+	if err != nil {
+		return PublicDownload{}, fmt.Errorf("get public file: %w", err)
+	}
+	return file, nil
+}
+
 func randomID(bytes int) (string, error) {
 	value := make([]byte, bytes)
 	if _, err := rand.Read(value); err != nil {
@@ -431,7 +458,7 @@ func safeFilename(name string) string {
 		return ""
 	}
 	name = filepath.Base(name)
-	if name == "." || name == "/" {
+	if name == "." || name == ".." || name == "/" {
 		return ""
 	}
 	return name

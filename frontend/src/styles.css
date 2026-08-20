@@ -269,6 +269,16 @@ h1 {
   border-bottom: 1px solid var(--line);
 }
 
+.public-file-list a {
+  display: block;
+  text-decoration: none;
+}
+
+.public-file-list a:hover strong,
+.public-file-list a:focus-visible strong {
+  color: var(--orange);
+}
+
 .public-file-list strong,
 .public-file-list span {
   display: block;

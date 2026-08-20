@@ -100,6 +100,36 @@ func TestAnotherOwnerCannotReadOrCompleteShare(t *testing.T) {
 	}
 }
 
+func TestPublicFileLookupRequiresActiveMatchingShare(t *testing.T) {
+	db := openDatabase(t)
+	service := shares.New(db, shares.Limits{MaxFileSize: 10, MaxBatchSize: 20, MaxFiles: 2})
+	active := createActiveShare(t, service, 1, "public.txt", "public-storage", 5)
+	createActiveShare(t, service, 2, "other.txt", "other-storage", 5)
+
+	file, err := service.GetPublicFile(context.Background(), active.PublicToken, "public-storage")
+	if err != nil {
+		t.Fatalf("get public file: %v", err)
+	}
+	if file.Name != "public.txt" || file.StorageKey != "public-storage" || file.SizeBytes != 5 {
+		t.Fatalf("unexpected public file: %#v", file)
+	}
+	if _, err := service.GetPublicFile(context.Background(), active.PublicToken, "other-storage"); !errors.Is(err, shares.ErrNotFound) {
+		t.Fatalf("expected mismatched share file to be hidden, got %v", err)
+	}
+
+	pending, err := service.Create(context.Background(), 1, []shares.FileInput{{Name: "pending.txt", SizeBytes: 1}})
+	if err != nil {
+		t.Fatalf("create pending share: %v", err)
+	}
+	var pendingToken string
+	if err := db.QueryRow("SELECT public_token FROM shares WHERE id = ?", pending.ID).Scan(&pendingToken); err != nil {
+		t.Fatalf("get pending token: %v", err)
+	}
+	if _, err := service.GetPublicFile(context.Background(), pendingToken, pending.ExpectedFiles[0].ID); !errors.Is(err, shares.ErrNotFound) {
+		t.Fatalf("expected pending file to be hidden, got %v", err)
+	}
+}
+
 func TestExistingNonExpiringShareRemainsReadable(t *testing.T) {
 	db := openDatabase(t)
 	service := shares.New(db, shares.Limits{MaxFileSize: 10, MaxBatchSize: 20, MaxFiles: 2})
@@ -190,4 +220,26 @@ func openDatabase(t *testing.T) *sql.DB {
 		}
 	}
 	return db
+}
+
+func createActiveShare(t *testing.T, service *shares.Service, ownerID int64, name, storageKey string, size int64) shares.OwnerShare {
+	t.Helper()
+	pending, err := service.Create(context.Background(), ownerID, []shares.FileInput{{Name: name, ContentType: "text/plain", SizeBytes: size}})
+	if err != nil {
+		t.Fatalf("create share: %v", err)
+	}
+	expected := pending.ExpectedFiles[0]
+	if err := service.ReserveUpload(context.Background(), ownerID, pending.ID, expected.ID, storageKey, name, "text/plain", size); err != nil {
+		t.Fatalf("reserve upload: %v", err)
+	}
+	if err := service.CompleteUpload(context.Background(), ownerID, pending.ID, expected.ID, shares.CompletedFile{
+		ID: storageKey, AttemptID: storageKey, StorageKey: storageKey, Name: name, ContentType: "text/plain", SizeBytes: size,
+	}); err != nil {
+		t.Fatalf("complete upload: %v", err)
+	}
+	active, err := service.GetOwner(context.Background(), ownerID, pending.ID)
+	if err != nil {
+		t.Fatalf("get active share: %v", err)
+	}
+	return active
 }

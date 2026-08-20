@@ -313,7 +313,7 @@ func safeFilename(name string) string {
 		return ""
 	}
 	name = filepath.Base(name)
-	if name == "." || name == "/" {
+	if name == "." || name == ".." || name == "/" {
 		return ""
 	}
 	return name

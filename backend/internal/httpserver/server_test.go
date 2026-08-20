@@ -5,8 +5,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"io"
+	"mime"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"testing"
 	"testing/fstest"
@@ -84,11 +87,116 @@ func TestCreateShareRequiresAuthentication(t *testing.T) {
 	}
 	defer db.Close()
 	service := shares.New(db, shares.Limits{MaxFileSize: 10, MaxBatchSize: 20, MaxFiles: 2})
-	server := httpserver.New(testFrontend(), "test", auth.RequireUser(auth.AuthentikResolver{}, provisionerStub{}), http.NotFoundHandler(), emptyJSON, shares.NewHandler(service))
+	server := httpserver.New(testFrontend(), "test", auth.RequireUser(auth.AuthentikResolver{}, provisionerStub{}), http.NotFoundHandler(), emptyJSON, shares.NewHandler(service, t.TempDir()))
 	response := requestBody(t, server, http.MethodPost, "/api/shares", `{"files":[{"name":"file.txt","sizeBytes":1}]}`)
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected status %d, got %d", http.StatusUnauthorized, response.StatusCode)
+	}
+}
+
+func TestPublicFileDownloadSupportsRangesAndSafeNames(t *testing.T) {
+	db, err := database.Open(context.Background(), filepath.Join(t.TempDir(), "app.db"))
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if _, err := db.Exec(`INSERT INTO users (id, external_id, username, email, display_name) VALUES (1, 'owner', 'owner', 'owner@example.com', 'Owner')`); err != nil {
+		t.Fatalf("insert owner: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO shares (id, owner_id, public_token, title, status) VALUES ('share', 1, 'public-token', 'Files', 'active')`); err != nil {
+		t.Fatalf("insert share: %v", err)
+	}
+	if _, err := db.Exec(`
+		INSERT INTO files (id, owner_id, share_id, storage_key, original_name, content_type, size_bytes)
+		VALUES ('file-1', 1, 'share', 'stored-file', '../quarter "one".txt', 'text/plain', 10)
+	`); err != nil {
+		t.Fatalf("insert file: %v", err)
+	}
+	if _, err := db.Exec(`
+		INSERT INTO files (id, owner_id, share_id, storage_key, original_name, content_type, size_bytes)
+		VALUES ('file-2', 1, 'share', 'dot-file', '..', 'text/plain', 1)
+	`); err != nil {
+		t.Fatalf("insert dot file: %v", err)
+	}
+	uploadDirectory := t.TempDir()
+	if err := os.WriteFile(filepath.Join(uploadDirectory, "stored-file"), []byte("0123456789"), 0o600); err != nil {
+		t.Fatalf("write stored file: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(uploadDirectory, "dot-file"), []byte("x"), 0o600); err != nil {
+		t.Fatalf("write dot file: %v", err)
+	}
+	service := shares.New(db, shares.Limits{MaxFileSize: 10, MaxBatchSize: 20, MaxFiles: 2})
+	server := httptest.NewServer(httpserver.New(testFrontend(), "test", auth.RequireUser(auth.AuthentikResolver{}, provisionerStub{}), http.NotFoundHandler(), emptyJSON, shares.NewHandler(service, uploadDirectory)))
+	t.Cleanup(server.Close)
+
+	rangeRequest, err := http.NewRequest(http.MethodGet, server.URL+"/api/public/shares/public-token/files/file-1", nil)
+	if err != nil {
+		t.Fatalf("create range request: %v", err)
+	}
+	rangeRequest.Header.Set("Range", "bytes=2-5")
+	response, err := server.Client().Do(rangeRequest)
+	if err != nil {
+		t.Fatalf("download range: %v", err)
+	}
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatalf("read range: %v", err)
+	}
+	if response.StatusCode != http.StatusPartialContent || string(body) != "2345" || response.Header.Get("Content-Range") != "bytes 2-5/10" {
+		t.Fatalf("unexpected range response: status=%d range=%q body=%q", response.StatusCode, response.Header.Get("Content-Range"), body)
+	}
+	mediaType, parameters, err := mime.ParseMediaType(response.Header.Get("Content-Disposition"))
+	if err != nil {
+		t.Fatalf("parse content disposition: %v", err)
+	}
+	if mediaType != "attachment" || parameters["filename"] != `quarter "one".txt` {
+		t.Fatalf("unsafe content disposition: %q", response.Header.Get("Content-Disposition"))
+	}
+	if response.Header.Get("Content-Type") != "application/octet-stream" || response.Header.Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("unexpected download security headers: %v", response.Header)
+	}
+
+	head, err := http.NewRequest(http.MethodHead, server.URL+"/api/public/shares/public-token/files/file-1", nil)
+	if err != nil {
+		t.Fatalf("create head request: %v", err)
+	}
+	headResponse, err := server.Client().Do(head)
+	if err != nil {
+		t.Fatalf("head download: %v", err)
+	}
+	defer headResponse.Body.Close()
+	headBody, err := io.ReadAll(headResponse.Body)
+	if err != nil {
+		t.Fatalf("read head response: %v", err)
+	}
+	if headResponse.StatusCode != http.StatusOK || len(headBody) != 0 || headResponse.ContentLength != 10 {
+		t.Fatalf("unexpected head response: status=%d length=%d body=%q", headResponse.StatusCode, headResponse.ContentLength, headBody)
+	}
+
+	invalidRange, err := http.NewRequest(http.MethodGet, server.URL+"/api/public/shares/public-token/files/file-1", nil)
+	if err != nil {
+		t.Fatalf("create invalid range request: %v", err)
+	}
+	invalidRange.Header.Set("Range", "bytes=99-100")
+	invalidResponse, err := server.Client().Do(invalidRange)
+	if err != nil {
+		t.Fatalf("download invalid range: %v", err)
+	}
+	defer invalidResponse.Body.Close()
+	if invalidResponse.StatusCode != http.StatusRequestedRangeNotSatisfiable || invalidResponse.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("unexpected invalid range response: status=%d headers=%v", invalidResponse.StatusCode, invalidResponse.Header)
+	}
+
+	dotResponse := request(t, server.Config.Handler, http.MethodHead, "/api/public/shares/public-token/files/file-2", "")
+	defer dotResponse.Body.Close()
+	_, dotParameters, err := mime.ParseMediaType(dotResponse.Header.Get("Content-Disposition"))
+	if err != nil {
+		t.Fatalf("parse dot filename disposition: %v", err)
+	}
+	if dotParameters["filename"] != "download" {
+		t.Fatalf("expected safe fallback filename, got %q", dotParameters["filename"])
 	}
 }
 
@@ -222,7 +330,7 @@ func shareTestServerWithDatabase(t *testing.T, db *sql.DB, service *shares.Servi
 	t.Helper()
 	resolver := auth.DevelopmentResolver{Identity: users.Identity{ExternalID: "test", Username: "test", Email: "test@example.com", DisplayName: "Test"}}
 	authenticate := auth.RequireUser(resolver, provisionerStub{id: ownerID})
-	server := httpserver.New(testFrontend(), "test", authenticate, http.NotFoundHandler(), emptyJSON, shares.NewHandler(service))
+	server := httpserver.New(testFrontend(), "test", authenticate, http.NotFoundHandler(), emptyJSON, shares.NewHandler(service, t.TempDir()))
 	return db, service, server
 }
 
