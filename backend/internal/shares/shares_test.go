@@ -128,6 +128,17 @@ func TestPublicFileLookupRequiresActiveMatchingShare(t *testing.T) {
 	if _, err := service.GetPublicFile(context.Background(), pendingToken, pending.ExpectedFiles[0].ID); !errors.Is(err, shares.ErrNotFound) {
 		t.Fatalf("expected pending file to be hidden, got %v", err)
 	}
+
+	files, err := service.GetPublicDownloads(context.Background(), active.PublicToken)
+	if err != nil {
+		t.Fatalf("list public downloads: %v", err)
+	}
+	if len(files) != 1 || files[0].ID != "public-storage" {
+		t.Fatalf("unexpected public downloads: %#v", files)
+	}
+	if _, err := service.GetPublicDownloads(context.Background(), pendingToken); !errors.Is(err, shares.ErrNotFound) {
+		t.Fatalf("expected pending downloads to be hidden, got %v", err)
+	}
 }
 
 func TestExistingNonExpiringShareRemainsReadable(t *testing.T) {

@@ -120,3 +120,7 @@ export async function getPublicShare(
 export function publicFileURL(token: string, fileID: string): string {
   return `/api/public/shares/${encodeURIComponent(token)}/files/${encodeURIComponent(fileID)}`;
 }
+
+export function publicDownloadAllURL(token: string): string {
+  return `/api/public/shares/${encodeURIComponent(token)}/download`;
+}

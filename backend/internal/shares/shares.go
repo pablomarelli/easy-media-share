@@ -444,6 +444,45 @@ func (service *Service) GetPublicFile(ctx context.Context, token, fileID string)
 	return file, nil
 }
 
+func (service *Service) GetPublicDownloads(ctx context.Context, token string) ([]PublicDownload, error) {
+	var shareID string
+	err := service.db.QueryRowContext(ctx, `
+		SELECT id FROM shares
+		WHERE public_token = ? AND status = ? AND deleted_at IS NULL
+		  AND (expires_at IS NULL OR expires_at > unixepoch())
+	`, token, StatusActive).Scan(&shareID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get public downloads share: %w", err)
+	}
+
+	rows, err := service.db.QueryContext(ctx, `
+		SELECT files.id, files.storage_key, files.original_name, files.content_type, files.size_bytes
+		FROM files
+		LEFT JOIN share_expected_files expected ON expected.completed_file_id = files.id
+		WHERE files.share_id = ?
+		ORDER BY expected.position IS NULL, expected.position, files.created_at, files.id
+	`, shareID)
+	if err != nil {
+		return nil, fmt.Errorf("list public downloads: %w", err)
+	}
+	defer rows.Close()
+	files := make([]PublicDownload, 0)
+	for rows.Next() {
+		var file PublicDownload
+		if err := rows.Scan(&file.ID, &file.StorageKey, &file.Name, &file.ContentType, &file.SizeBytes); err != nil {
+			return nil, fmt.Errorf("scan public download: %w", err)
+		}
+		files = append(files, file)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list public downloads: %w", err)
+	}
+	return files, nil
+}
+
 func randomID(bytes int) (string, error) {
 	value := make([]byte, bytes)
 	if _, err := rand.Read(value); err != nil {

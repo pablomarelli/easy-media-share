@@ -1,6 +1,7 @@
 package httpserver_test
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"database/sql"
@@ -11,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"testing/fstest"
 
@@ -197,6 +199,112 @@ func TestPublicFileDownloadSupportsRangesAndSafeNames(t *testing.T) {
 	}
 	if dotParameters["filename"] != "download" {
 		t.Fatalf("expected safe fallback filename, got %q", dotParameters["filename"])
+	}
+}
+
+func TestPublicDownloadAllStreamsRootFilesWithUniqueNames(t *testing.T) {
+	db, err := database.Open(context.Background(), filepath.Join(t.TempDir(), "app.db"))
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if _, err := db.Exec(`INSERT INTO users (id, external_id, username, email, display_name) VALUES (1, 'owner', 'owner', 'owner@example.com', 'Owner')`); err != nil {
+		t.Fatalf("insert owner: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO shares (id, owner_id, public_token, title, status) VALUES ('share', 1, 'zip-token', 'Files', 'active')`); err != nil {
+		t.Fatalf("insert share: %v", err)
+	}
+	files := []struct {
+		id, storageKey, name, contents string
+	}{
+		{id: "file-1", storageKey: "stored-1", name: "photos/photo.jpg", contents: "first"},
+		{id: "file-2", storageKey: "stored-2", name: "photo.jpg", contents: "second"},
+		{id: "file-3", storageKey: "stored-3", name: "photo (2).jpg", contents: "third"},
+	}
+	uploadDirectory := t.TempDir()
+	for _, file := range files {
+		if _, err := db.Exec(`
+			INSERT INTO files (id, owner_id, share_id, storage_key, original_name, content_type, size_bytes)
+			VALUES (?, 1, 'share', ?, ?, 'image/jpeg', ?)
+		`, file.id, file.storageKey, file.name, len(file.contents)); err != nil {
+			t.Fatalf("insert file: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(uploadDirectory, file.storageKey), []byte(file.contents), 0o600); err != nil {
+			t.Fatalf("write stored file: %v", err)
+		}
+	}
+	service := shares.New(db, shares.Limits{MaxFileSize: 10, MaxBatchSize: 20, MaxFiles: 3})
+	handler := httpserver.New(testFrontend(), "test", auth.RequireUser(auth.AuthentikResolver{}, provisionerStub{}), http.NotFoundHandler(), emptyJSON, shares.NewHandler(service, uploadDirectory))
+	response := request(t, handler, http.MethodGet, "/api/public/shares/zip-token/download", "application/zip")
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatalf("read ZIP response: %v", err)
+	}
+	if response.StatusCode != http.StatusOK || response.Header.Get("Content-Type") != "application/zip" || response.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("unexpected ZIP response: status=%d headers=%v", response.StatusCode, response.Header)
+	}
+	archive, err := zip.NewReader(bytes.NewReader(body), int64(len(body)))
+	if err != nil {
+		t.Fatalf("open ZIP response: %v", err)
+	}
+	wantNames := []string{"photo.jpg", "photo (2).jpg", "photo (2) (2).jpg"}
+	gotNames := make([]string, len(archive.File))
+	for index, entry := range archive.File {
+		gotNames[index] = entry.Name
+		if filepath.Base(entry.Name) != entry.Name {
+			t.Fatalf("ZIP entry is not at archive root: %q", entry.Name)
+		}
+		reader, err := entry.Open()
+		if err != nil {
+			t.Fatalf("open ZIP entry: %v", err)
+		}
+		contents, err := io.ReadAll(reader)
+		reader.Close()
+		if err != nil {
+			t.Fatalf("read ZIP entry: %v", err)
+		}
+		if string(contents) != files[index].contents {
+			t.Fatalf("unexpected contents for %q: %q", entry.Name, contents)
+		}
+	}
+	if !slices.Equal(gotNames, wantNames) {
+		t.Fatalf("unexpected ZIP names: got %v want %v", gotNames, wantNames)
+	}
+	if matches, err := filepath.Glob(filepath.Join(uploadDirectory, "*.zip")); err != nil || len(matches) != 0 {
+		t.Fatalf("download created temporary ZIP: matches=%v error=%v", matches, err)
+	}
+	head := request(t, handler, http.MethodHead, "/api/public/shares/zip-token/download", "application/zip")
+	defer head.Body.Close()
+	headBody, err := io.ReadAll(head.Body)
+	if err != nil {
+		t.Fatalf("read ZIP HEAD response: %v", err)
+	}
+	_, disposition, err := mime.ParseMediaType(head.Header.Get("Content-Disposition"))
+	if err != nil {
+		t.Fatalf("parse ZIP content disposition: %v", err)
+	}
+	if head.StatusCode != http.StatusOK || len(headBody) != 0 || disposition["filename"] != "shared-files.zip" {
+		t.Fatalf("unexpected ZIP HEAD response: status=%d disposition=%v body=%q", head.StatusCode, disposition, headBody)
+	}
+
+	if err := os.Remove(filepath.Join(uploadDirectory, "stored-2")); err != nil {
+		t.Fatalf("remove ZIP source: %v", err)
+	}
+	missing := request(t, handler, http.MethodGet, "/api/public/shares/zip-token/download", "application/zip")
+	defer missing.Body.Close()
+	missingBody, err := io.ReadAll(missing.Body)
+	if err != nil {
+		t.Fatalf("read missing-source response: %v", err)
+	}
+	if missing.StatusCode != http.StatusNotFound || bytes.HasPrefix(missingBody, []byte("PK")) {
+		t.Fatalf("missing source emitted ZIP data: status=%d body=%q", missing.StatusCode, missingBody)
+	}
+
+	unknown := request(t, handler, http.MethodGet, "/api/public/shares/unknown/download", "application/zip")
+	defer unknown.Body.Close()
+	if unknown.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected unknown ZIP status %d, got %d", http.StatusNotFound, unknown.StatusCode)
 	}
 }
 

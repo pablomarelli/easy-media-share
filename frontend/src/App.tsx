@@ -9,6 +9,7 @@ import {
   getCurrentUser,
   getPublicShare,
   getUploadConfig,
+  publicDownloadAllURL,
   publicFileURL,
   type CurrentUser,
   type OwnerShare,
@@ -303,7 +304,12 @@ function PublicSharePage() {
   return (
     <section className="public-share">
       <div className="eyebrow">Shared files</div>
-      <h1>{share.title}</h1>
+      <div className="public-share-heading">
+        <h1>{share.title}</h1>
+        <a className="download-all" href={publicDownloadAllURL(token)}>
+          Download all files
+        </a>
+      </div>
       {share.message && <p className="intro">{share.message}</p>}
       <ul className="public-file-list">
         {share.files.map((file) => (

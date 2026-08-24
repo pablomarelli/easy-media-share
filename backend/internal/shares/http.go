@@ -1,8 +1,10 @@
 package shares
 
 import (
+	"archive/zip"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"mime"
@@ -90,6 +92,10 @@ func (handler *Handler) owner(response http.ResponseWriter, request *http.Reques
 func (handler *Handler) public(response http.ResponseWriter, request *http.Request) {
 	setPublicHeaders(response)
 	parts := strings.Split(strings.TrimPrefix(request.URL.Path, "/api/public/shares/"), "/")
+	if len(parts) == 2 && parts[0] != "" && parts[1] == "download" {
+		handler.downloadAll(response, request, parts[0])
+		return
+	}
 	if len(parts) == 3 && parts[0] != "" && parts[1] == "files" && parts[2] != "" {
 		handler.download(response, request, parts[0], parts[2])
 		return
@@ -120,24 +126,13 @@ func (handler *Handler) download(response http.ResponseWriter, request *http.Req
 		writeError(response, http.StatusInternalServerError, "could not load file")
 		return
 	}
-	if file.StorageKey == "" || file.StorageKey == "." || filepath.Base(file.StorageKey) != file.StorageKey || strings.ContainsAny(file.StorageKey, `/\`) {
-		slog.Error("invalid public file storage key", "file_id", file.ID)
-		http.NotFound(response, request)
-		return
-	}
-	stored, err := os.Open(filepath.Join(handler.uploadDirectory, file.StorageKey))
+	stored, err := handler.openPublicFile(file)
 	if err != nil {
 		slog.Error("open public file", "file_id", file.ID, "error", err)
 		http.NotFound(response, request)
 		return
 	}
 	defer stored.Close()
-	stat, err := stored.Stat()
-	if err != nil || !stat.Mode().IsRegular() || stat.Size() != file.SizeBytes {
-		slog.Error("validate public file", "file_id", file.ID, "error", err)
-		http.NotFound(response, request)
-		return
-	}
 	name := safeDownloadName(file.Name)
 	disposition := mime.FormatMediaType("attachment", map[string]string{"filename": name})
 	if disposition == "" {
@@ -146,6 +141,102 @@ func (handler *Handler) download(response http.ResponseWriter, request *http.Req
 	response.Header().Set("Content-Disposition", disposition)
 	response.Header().Set("Content-Type", "application/octet-stream")
 	http.ServeContent(publicResponseWriter{ResponseWriter: response}, request, name, time.Time{}, stored)
+}
+
+func (handler *Handler) downloadAll(response http.ResponseWriter, request *http.Request, token string) {
+	files, err := handler.service.GetPublicDownloads(request.Context(), token)
+	if errors.Is(err, ErrNotFound) {
+		http.NotFound(response, request)
+		return
+	}
+	if err != nil {
+		writeError(response, http.StatusInternalServerError, "could not load files")
+		return
+	}
+	storedFiles := make([]*os.File, 0, len(files))
+	for _, file := range files {
+		stored, err := handler.openPublicFile(file)
+		if err != nil {
+			for _, opened := range storedFiles {
+				_ = opened.Close()
+			}
+			slog.Error("open public ZIP file", "file_id", file.ID, "error", err)
+			http.NotFound(response, request)
+			return
+		}
+		storedFiles = append(storedFiles, stored)
+	}
+	defer func() {
+		for _, stored := range storedFiles {
+			_ = stored.Close()
+		}
+	}()
+
+	disposition := mime.FormatMediaType("attachment", map[string]string{"filename": "shared-files.zip"})
+	response.Header().Set("Content-Disposition", disposition)
+	response.Header().Set("Content-Type", "application/zip")
+	if request.Method == http.MethodHead {
+		response.WriteHeader(http.StatusOK)
+		return
+	}
+
+	archive := zip.NewWriter(response)
+	usedNames := make(map[string]struct{}, len(files))
+	for index, file := range files {
+		name := uniqueArchiveName(safeDownloadName(file.Name), usedNames)
+		entry, err := archive.CreateHeader(&zip.FileHeader{Name: name, Method: zip.Store})
+		if err != nil {
+			slog.Error("create public ZIP entry", "file_id", file.ID, "error", err)
+			return
+		}
+		if _, err := io.Copy(entry, storedFiles[index]); err != nil {
+			slog.Error("stream public ZIP entry", "file_id", file.ID, "error", err)
+			return
+		}
+	}
+	if err := archive.Close(); err != nil {
+		slog.Error("finish public ZIP", "error", err)
+	}
+}
+
+func (handler *Handler) openPublicFile(file PublicDownload) (*os.File, error) {
+	if file.StorageKey == "" || file.StorageKey == "." || filepath.Base(file.StorageKey) != file.StorageKey || strings.ContainsAny(file.StorageKey, `/\`) {
+		return nil, fmt.Errorf("invalid storage key")
+	}
+	stored, err := os.Open(filepath.Join(handler.uploadDirectory, file.StorageKey))
+	if err != nil {
+		return nil, err
+	}
+	stat, err := stored.Stat()
+	if err != nil {
+		_ = stored.Close()
+		return nil, fmt.Errorf("stat stored file: %w", err)
+	}
+	if !stat.Mode().IsRegular() || stat.Size() != file.SizeBytes {
+		_ = stored.Close()
+		return nil, errors.New("stored file size or type mismatch")
+	}
+	return stored, nil
+}
+
+func uniqueArchiveName(name string, used map[string]struct{}) string {
+	if _, exists := used[name]; !exists {
+		used[name] = struct{}{}
+		return name
+	}
+	extension := filepath.Ext(name)
+	stem := strings.TrimSuffix(name, extension)
+	if stem == "" {
+		stem = name
+		extension = ""
+	}
+	for suffix := 2; ; suffix++ {
+		candidate := fmt.Sprintf("%s (%d)%s", stem, suffix, extension)
+		if _, exists := used[candidate]; !exists {
+			used[candidate] = struct{}{}
+			return candidate
+		}
+	}
 }
 
 type publicResponseWriter struct {

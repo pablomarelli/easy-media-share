@@ -77,6 +77,9 @@ describe("App", () => {
       "href",
       "/api/public/shares/public-token/files/file-1",
     );
+    expect(
+      screen.getByRole("link", { name: "Download all files" }),
+    ).toHaveAttribute("href", "/api/public/shares/public-token/download");
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(fetch).toHaveBeenCalledWith(
       "/api/public/shares/public-token",
