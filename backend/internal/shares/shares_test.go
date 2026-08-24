@@ -218,6 +218,57 @@ func TestOnlyMissingStaleUploadReservationsAreReleased(t *testing.T) {
 	}
 }
 
+func TestOwnerSharesAreNewestFirstWithEffectiveStatusFilters(t *testing.T) {
+	db := openDatabase(t)
+	service := shares.New(db, shares.Limits{MaxFileSize: 10, MaxBatchSize: 20, MaxFiles: 2})
+	now := time.Now().Unix()
+	for _, share := range []struct {
+		id, token, status string
+		ownerID           int64
+		expiresAt         int64
+		createdAt         int64
+	}{
+		{id: "pending", token: "pending-token", status: shares.StatusPending, ownerID: 1, expiresAt: now + 3600, createdAt: 100},
+		{id: "active", token: "active-token", status: shares.StatusActive, ownerID: 1, expiresAt: now + 3600, createdAt: 200},
+		{id: "expired", token: "expired-token", status: shares.StatusActive, ownerID: 1, expiresAt: 1, createdAt: 300},
+		{id: "other", token: "other-token", status: shares.StatusActive, ownerID: 2, expiresAt: now + 3600, createdAt: 400},
+		{id: "same-old", token: "same-old-token", status: shares.StatusActive, ownerID: 1, expiresAt: now + 3600, createdAt: 400},
+		{id: "same-new", token: "same-new-token", status: shares.StatusActive, ownerID: 1, expiresAt: now + 3600, createdAt: 400},
+	} {
+		if _, err := db.Exec(`
+			INSERT INTO shares (id, owner_id, public_token, title, status, expires_at, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?)
+		`, share.id, share.ownerID, share.token, share.id, share.status, share.expiresAt, share.createdAt); err != nil {
+			t.Fatalf("insert share: %v", err)
+		}
+	}
+
+	all, err := service.ListOwner(context.Background(), 1, "")
+	if err != nil {
+		t.Fatalf("list owner shares: %v", err)
+	}
+	if len(all) != 5 || all[0].ID != "same-new" || all[1].ID != "same-old" || all[2].ID != "expired" || all[2].Status != shares.StatusExpired || all[2].PublicPath != "" || all[3].ID != "active" || all[3].PublicPath == "" || all[4].ID != "pending" {
+		t.Fatalf("unexpected owner shares: %#v", all)
+	}
+	active, err := service.ListOwner(context.Background(), 1, shares.StatusActive)
+	if err != nil {
+		t.Fatalf("filter active shares: %v", err)
+	}
+	if len(active) != 3 || active[0].ID != "same-new" || active[1].ID != "same-old" || active[2].ID != "active" {
+		t.Fatalf("unexpected active shares: %#v", active)
+	}
+	expired, err := service.GetOwner(context.Background(), 1, "expired")
+	if err != nil {
+		t.Fatalf("get expired owner share: %v", err)
+	}
+	if expired.Status != shares.StatusExpired || expired.PublicPath != "" {
+		t.Fatalf("expired owner share exposed active access: %#v", expired)
+	}
+	if _, err := service.ListOwner(context.Background(), 1, "unknown"); !errors.Is(err, shares.ErrInvalid) {
+		t.Fatalf("expected invalid status filter, got %v", err)
+	}
+}
+
 func openDatabase(t *testing.T) *sql.DB {
 	t.Helper()
 	db, err := database.Open(context.Background(), filepath.Join(t.TempDir(), "app.db"))

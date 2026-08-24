@@ -42,6 +42,23 @@ func TestShareHTTPVisibilityAndOwnership(t *testing.T) {
 	if pending.Status != shares.StatusPending || pending.PublicToken != "" || pending.PublicPath != "" {
 		t.Fatalf("pending response exposed a public link: %#v", pending)
 	}
+	pendingList := request(t, ownerServer, http.MethodGet, "/api/shares?status=pending", "application/json")
+	defer pendingList.Body.Close()
+	if pendingList.StatusCode != http.StatusOK {
+		t.Fatalf("expected owner list status %d, got %d", http.StatusOK, pendingList.StatusCode)
+	}
+	var listed []shares.OwnerShareSummary
+	if err := json.NewDecoder(pendingList.Body).Decode(&listed); err != nil {
+		t.Fatalf("decode owner shares: %v", err)
+	}
+	if len(listed) != 1 || listed[0].ID != pending.ID {
+		t.Fatalf("unexpected owner share list: %#v", listed)
+	}
+	invalidList := request(t, ownerServer, http.MethodGet, "/api/shares?status=unknown", "application/json")
+	defer invalidList.Body.Close()
+	if invalidList.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected invalid filter status %d, got %d", http.StatusBadRequest, invalidList.StatusCode)
+	}
 
 	var pendingToken string
 	if err := db.QueryRow("SELECT public_token FROM shares WHERE id = ?", pending.ID).Scan(&pendingToken); err != nil {
@@ -60,6 +77,15 @@ func TestShareHTTPVisibilityAndOwnership(t *testing.T) {
 	defer otherOwner.Body.Close()
 	if otherOwner.StatusCode != http.StatusNotFound {
 		t.Fatalf("expected concealed status %d for another owner, got %d", http.StatusNotFound, otherOwner.StatusCode)
+	}
+	otherOwnerList := request(t, otherOwnerServer, http.MethodGet, "/api/shares", "application/json")
+	defer otherOwnerList.Body.Close()
+	var otherShares []shares.OwnerShareSummary
+	if err := json.NewDecoder(otherOwnerList.Body).Decode(&otherShares); err != nil {
+		t.Fatalf("decode other owner shares: %v", err)
+	}
+	if len(otherShares) != 0 {
+		t.Fatalf("other owner saw shares: %#v", otherShares)
 	}
 
 	for index, expected := range pending.ExpectedFiles {
@@ -94,6 +120,11 @@ func TestCreateShareRequiresAuthentication(t *testing.T) {
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected status %d, got %d", http.StatusUnauthorized, response.StatusCode)
+	}
+	listResponse := request(t, server, http.MethodGet, "/api/shares", "application/json")
+	defer listResponse.Body.Close()
+	if listResponse.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected list status %d, got %d", http.StatusUnauthorized, listResponse.StatusCode)
 	}
 }
 

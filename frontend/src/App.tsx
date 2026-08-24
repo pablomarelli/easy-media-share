@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { NavLink, Route, Routes, useLocation, useParams } from "react-router";
 import Uppy from "@uppy/core";
 import Dashboard from "@uppy/react/dashboard";
@@ -7,12 +7,14 @@ import "@uppy/core/css/style.min.css";
 import "@uppy/dashboard/css/style.min.css";
 import {
   getCurrentUser,
+  getOwnerShares,
   getPublicShare,
   getUploadConfig,
   publicDownloadAllURL,
   publicFileURL,
   type CurrentUser,
   type OwnerShare,
+  type OwnerShareSummary,
   type PublicShare,
   type UploadConfig,
 } from "./api";
@@ -36,6 +38,11 @@ function OwnerApp() {
   const [serverStatus, setServerStatus] = useState<ServerStatus>("checking");
   const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null);
   const [uploadConfig, setUploadConfig] = useState<UploadConfig | null>(null);
+  const [ownerShares, setOwnerShares] = useState<OwnerShareSummary[] | null>(
+    null,
+  );
+  const [ownerSharesError, setOwnerSharesError] = useState(false);
+  const [ownerSharesVersion, setOwnerSharesVersion] = useState(0);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -58,6 +65,19 @@ function OwnerApp() {
 
     return () => controller.abort();
   }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setOwnerSharesError(false);
+    getOwnerShares(controller.signal)
+      .then(setOwnerShares)
+      .catch((error: unknown) => {
+        if (!(error instanceof DOMException && error.name === "AbortError")) {
+          setOwnerSharesError(true);
+        }
+      });
+    return () => controller.abort();
+  }, [ownerSharesVersion]);
 
   return (
     <div className="app-shell">
@@ -93,7 +113,15 @@ function OwnerApp() {
           <Route
             index
             element={
-              <Home currentUser={currentUser} uploadConfig={uploadConfig} />
+              <Home
+                currentUser={currentUser}
+                uploadConfig={uploadConfig}
+                ownerShares={ownerShares}
+                ownerSharesError={ownerSharesError}
+                onSharePublished={() =>
+                  setOwnerSharesVersion((version) => version + 1)
+                }
+              />
             }
           />
           <Route path="about" element={<About />} />
@@ -121,9 +149,15 @@ function UserBadge({ user }: { user: CurrentUser }) {
 function Home({
   currentUser,
   uploadConfig,
+  ownerShares,
+  ownerSharesError,
+  onSharePublished,
 }: {
   currentUser: CurrentUser | null;
   uploadConfig: UploadConfig | null;
+  ownerShares: OwnerShareSummary[] | null;
+  ownerSharesError: boolean;
+  onSharePublished: () => void;
 }) {
   return (
     <section className="dashboard">
@@ -139,11 +173,18 @@ function Home({
       </p>
 
       {uploadConfig ? (
-        <UploadArea config={uploadConfig} />
+        <UploadArea config={uploadConfig} onSharePublished={onSharePublished} />
       ) : (
         <div className="upload-loading" role="status">
           Preparing secure uploads...
         </div>
+      )}
+
+      {ownerShares && <OwnerShares shares={ownerShares} />}
+      {ownerSharesError && (
+        <p className="owner-shares-error" role="alert">
+          Shares are unavailable. Uploads are still ready.
+        </p>
       )}
 
       <div className="status-grid">
@@ -171,9 +212,96 @@ function Home({
   );
 }
 
-function UploadArea({ config }: { config: UploadConfig }) {
+type OwnerShareFilter = "all" | OwnerShareSummary["status"];
+
+function OwnerShares({ shares }: { shares: OwnerShareSummary[] }) {
+  const [filter, setFilter] = useState<OwnerShareFilter>("all");
+  const visibleShares =
+    filter === "all"
+      ? shares
+      : shares.filter((share) => share.status === filter);
+  const filters: Array<{ value: OwnerShareFilter; label: string }> = [
+    { value: "all", label: "All" },
+    { value: "pending", label: "Pending" },
+    { value: "active", label: "Active" },
+    { value: "expired", label: "Expired" },
+  ];
+
+  return (
+    <section className="owner-shares" aria-labelledby="owner-shares-title">
+      <div className="owner-shares-heading">
+        <div>
+          <div className="eyebrow">Library</div>
+          <h2 id="owner-shares-title">Your shares</h2>
+        </div>
+        <div className="share-filters" aria-label="Filter shares">
+          {filters.map(({ value, label }) => (
+            <button
+              key={value}
+              type="button"
+              aria-label={label}
+              aria-pressed={filter === value}
+              onClick={() => setFilter(value)}
+            >
+              {label}
+              <span aria-hidden="true">
+                {value === "all"
+                  ? shares.length
+                  : shares.filter((share) => share.status === value).length}
+              </span>
+            </button>
+          ))}
+        </div>
+      </div>
+      {visibleShares.length === 0 ? (
+        <p className="owner-shares-empty">
+          No {filter === "all" ? "" : `${filter} `}shares.
+        </p>
+      ) : (
+        <ul className="owner-share-list">
+          {visibleShares.map((share) => (
+            <li key={share.id}>
+              <div>
+                <span className={`share-state share-state--${share.status}`}>
+                  {share.status}
+                </span>
+                <h3>
+                  {share.publicPath ? (
+                    <a href={share.publicPath}>{share.title}</a>
+                  ) : (
+                    share.title
+                  )}
+                </h3>
+              </div>
+              <div className="share-summary">
+                <span>
+                  {share.completedFiles}/{share.expectedFiles} files
+                </span>
+                <span>{formatShareDate(share.expiresAt)}</span>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+function formatShareDate(expiresAt: number | null) {
+  if (expiresAt === null) return "No expiration";
+  return `Expires ${new Date(expiresAt * 1000).toLocaleDateString()}`;
+}
+
+function UploadArea({
+  config,
+  onSharePublished,
+}: {
+  config: UploadConfig;
+  onSharePublished: () => void;
+}) {
   const [published, setPublished] = useState<OwnerShare | null>(null);
   const [publishError, setPublishError] = useState(false);
+  const notifySharePublished = useEffectEvent(onSharePublished);
   const activeShareID = useRef<string | null>(null);
   const [uppy] = useState(() =>
     new Uppy<ShareUploadMeta, Record<string, never>>({
@@ -201,7 +329,12 @@ function UploadArea({ config }: { config: UploadConfig }) {
       failed?: readonly unknown[];
     }) => {
       void publishedShareFor(result, activeShareID.current)
-        .then(setPublished)
+        .then((share) => {
+          setPublished(share);
+          if (share) {
+            notifySharePublished();
+          }
+        })
         .catch(() => setPublishError(true));
     };
     uppy.addPreProcessor(prepare);

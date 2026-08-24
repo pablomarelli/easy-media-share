@@ -30,6 +30,8 @@ func (handler *Handler) ServeHTTP(response http.ResponseWriter, request *http.Re
 	switch {
 	case request.Method == http.MethodPost && request.URL.Path == "/api/shares":
 		handler.create(response, request)
+	case request.Method == http.MethodGet && request.URL.Path == "/api/shares":
+		handler.listOwner(response, request)
 	case request.Method == http.MethodGet && strings.HasPrefix(request.URL.Path, "/api/shares/"):
 		handler.owner(response, request)
 	case (request.Method == http.MethodGet || request.Method == http.MethodHead) && strings.HasPrefix(request.URL.Path, "/api/public/shares/"):
@@ -37,6 +39,24 @@ func (handler *Handler) ServeHTTP(response http.ResponseWriter, request *http.Re
 	default:
 		http.NotFound(response, request)
 	}
+}
+
+func (handler *Handler) listOwner(response http.ResponseWriter, request *http.Request) {
+	user, ok := auth.UserFromContext(request.Context())
+	if !ok {
+		writeError(response, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	ownerShares, err := handler.service.ListOwner(request.Context(), user.ID, request.URL.Query().Get("status"))
+	if errors.Is(err, ErrInvalid) {
+		writeError(response, http.StatusBadRequest, "invalid status filter")
+		return
+	}
+	if err != nil {
+		writeError(response, http.StatusInternalServerError, "could not list shares")
+		return
+	}
+	writeJSON(response, http.StatusOK, ownerShares)
 }
 
 func (handler *Handler) create(response http.ResponseWriter, request *http.Request) {

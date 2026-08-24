@@ -27,13 +27,24 @@ export type ExpectedFile = ShareFileInput & {
 
 export type OwnerShare = {
   id: string;
-  status: "pending" | "active";
+  status: "pending" | "active" | "expired";
   title: string;
   message: string;
   expiresAt: number | null;
   files: ExpectedFile[];
   completedFiles: number;
   publicToken?: string;
+  publicPath?: string;
+};
+
+export type OwnerShareSummary = {
+  id: string;
+  status: "pending" | "active" | "expired";
+  title: string;
+  expiresAt: number | null;
+  createdAt: number;
+  expectedFiles: number;
+  completedFiles: number;
   publicPath?: string;
 };
 
@@ -101,6 +112,19 @@ export async function getShare(id: string): Promise<OwnerShare> {
     throw new Error(`Share request failed with ${response.status}`);
   }
   return (await response.json()) as OwnerShare;
+}
+
+export async function getOwnerShares(
+  signal: AbortSignal,
+): Promise<OwnerShareSummary[]> {
+  const response = await fetch("/api/shares", {
+    signal,
+    headers: { Accept: "application/json" },
+  });
+  if (!response.ok) {
+    throw new Error(`Owner shares request failed with ${response.status}`);
+  }
+  return (await response.json()) as OwnerShareSummary[];
 }
 
 export async function getPublicShare(
