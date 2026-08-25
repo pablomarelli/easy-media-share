@@ -94,7 +94,7 @@ func run() error {
 	workers.Add(2)
 	go func() {
 		defer workers.Done()
-		cleanupUploads(ctx, uploadService, cfg.AbandonedUploadAge)
+		cleanupUploads(ctx, uploadService, cfg.UploadCleanupInterval)
 	}()
 	go func() {
 		defer workers.Done()
@@ -125,7 +125,7 @@ func run() error {
 
 func cleanupShares(ctx context.Context, service *uploads.Service, interval time.Duration) {
 	if err := service.CleanupShares(ctx); err != nil {
-		slog.Error("clean deleted shares", "error", err)
+		slog.Error("clean queued shares", "error", err)
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -135,7 +135,7 @@ func cleanupShares(ctx context.Context, service *uploads.Service, interval time.
 			return
 		case <-ticker.C:
 			if err := service.CleanupShares(ctx); err != nil {
-				slog.Error("clean deleted shares", "error", err)
+				slog.Error("clean queued shares", "error", err)
 			}
 		}
 	}

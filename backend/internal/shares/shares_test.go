@@ -546,6 +546,61 @@ func TestOwnerCleanupIsDurableAndFinalizesMetadata(t *testing.T) {
 	}
 }
 
+func TestPendingActivityDefersAbandonedBatchCleanup(t *testing.T) {
+	db := openDatabase(t)
+	now := time.Date(2026, time.August, 25, 18, 0, 0, 0, time.UTC)
+	service := shares.New(db, shares.Limits{MaxFileSize: 10, MaxBatchSize: 10, MaxFiles: 1}, shares.WithClock(func() time.Time { return now }))
+	pending, err := service.Create(context.Background(), 1, []shares.FileInput{{Name: "file.txt", ContentType: "text/plain", SizeBytes: 2}})
+	if err != nil {
+		t.Fatalf("create pending share: %v", err)
+	}
+	var activity int64
+	if err := db.QueryRow("SELECT pending_activity_at FROM shares WHERE id = ?", pending.ID).Scan(&activity); err != nil {
+		t.Fatalf("read initial activity: %v", err)
+	}
+	if activity != now.UnixNano() {
+		t.Fatalf("unexpected initial activity %d, want %d", activity, now.UnixNano())
+	}
+
+	now = now.Add(time.Hour)
+	expected := pending.ExpectedFiles[0]
+	if err := service.ReserveUpload(context.Background(), 1, pending.ID, expected.ID, "attempt", expected.Name, expected.ContentType, expected.SizeBytes); err != nil {
+		t.Fatalf("reserve upload: %v", err)
+	}
+	now = now.Add(23*time.Hour + 59*time.Minute + 59*time.Second)
+	queued, err := service.QueueAbandonedPending(context.Background(), 24*time.Hour)
+	if err != nil || queued != 0 {
+		t.Fatalf("queued active pending share before deadline: %d, %v", queued, err)
+	}
+	if err := service.TouchUploadActivity(context.Background(), 1, pending.ID, expected.ID, "attempt"); err != nil {
+		t.Fatalf("touch resumed upload: %v", err)
+	}
+	now = now.Add(24*time.Hour - time.Second)
+	queued, err = service.QueueAbandonedPending(context.Background(), 24*time.Hour)
+	if err != nil || queued != 0 {
+		t.Fatalf("queued resumed share before reset deadline: %d, %v", queued, err)
+	}
+	now = now.Add(time.Second)
+	queued, err = service.QueueAbandonedPending(context.Background(), 24*time.Hour)
+	if err != nil || queued != 1 {
+		t.Fatalf("expected share cleanup at inactivity deadline: %d, %v", queued, err)
+	}
+	owner, err := service.GetOwner(context.Background(), 1, pending.ID)
+	if err != nil || owner.Status != shares.StatusCleanupPending {
+		t.Fatalf("unexpected abandoned owner state: %#v, %v", owner, err)
+	}
+	var reason string
+	if err := db.QueryRow("SELECT reason FROM share_cleanup_jobs WHERE share_id = ?", pending.ID).Scan(&reason); err != nil {
+		t.Fatalf("read abandoned cleanup job: %v", err)
+	}
+	if reason != "abandoned_pending" {
+		t.Fatalf("unexpected abandoned cleanup reason %q", reason)
+	}
+	if err := service.TouchUploadActivity(context.Background(), 1, pending.ID, expected.ID, "attempt"); !errors.Is(err, shares.ErrNotFound) {
+		t.Fatalf("cleanup-pending share accepted activity: %v", err)
+	}
+}
+
 func openDatabase(t *testing.T) *sql.DB {
 	t.Helper()
 	db, err := database.Open(context.Background(), filepath.Join(t.TempDir(), "app.db"))

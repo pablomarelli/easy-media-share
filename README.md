@@ -56,7 +56,8 @@ Development auth refuses to start unless `ALLOW_INSECURE_DEV_AUTH=true` is also 
 | `MAX_DROP_SIZE` | `21474836480` | Maximum aggregate bytes per upload batch |
 | `MAX_FILES_PER_DROP` | `100` | Maximum files per upload batch |
 | `UPLOAD_CHUNK_SIZE` | `5242880` | Bytes sent in each upload request |
-| `ABANDONED_UPLOAD_AGE` | `24h` | Age after which incomplete uploads are removed |
+| `ABANDONED_UPLOAD_AGE` | `24h` | Inactivity age after which pending batches and incomplete uploads are removed |
+| `UPLOAD_CLEANUP_INTERVAL` | `15m` | Interval for sweeping orphaned and abandoned tus uploads |
 | `SHARE_CLEANUP_INTERVAL` | `1m` | Interval for retrying queued share file and metadata cleanup |
 | `MAX_CONCURRENT_FILE_DOWNLOADS_PER_IP` | `4` | Concurrent individual file downloads allowed per client IP |
 | `MAX_CONCURRENT_ZIP_DOWNLOADS_PER_IP` | `1` | Concurrent download-all ZIP streams allowed per client IP |

@@ -113,6 +113,43 @@ func TestUploadEnforcesOwnership(t *testing.T) {
 	}
 }
 
+func TestTusResumeTouchesPendingBatchActivity(t *testing.T) {
+	db, service := testDatabaseAndUploadService(t, 1, 10)
+	shareService := shares.New(db, shares.Limits{MaxFileSize: 10, MaxBatchSize: 10, MaxFiles: 1})
+	pending, err := shareService.Create(context.Background(), 1, []shares.FileInput{{Name: "resume.txt", ContentType: "text/plain", SizeBytes: 2}})
+	if err != nil {
+		t.Fatalf("create pending share: %v", err)
+	}
+	handler := authenticatedHandler(service)
+	location := createManifestUpload(t, handler, 1, pending.ID, pending.ExpectedFiles[0].ID, "resume.txt", 2)
+	assertTouched := func(method string, body *bytes.Reader, offset string) {
+		t.Helper()
+		if _, err := db.Exec("UPDATE shares SET pending_activity_at = 1 WHERE id = ?", pending.ID); err != nil {
+			t.Fatalf("reset pending activity: %v", err)
+		}
+		request := httptest.NewRequest(method, location, body)
+		request.Header.Set("Tus-Resumable", "1.0.0")
+		if method == http.MethodPatch {
+			request.Header.Set("Upload-Offset", offset)
+			request.Header.Set("Content-Type", "application/offset+octet-stream")
+		}
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if response.Code != http.StatusOK && response.Code != http.StatusNoContent {
+			t.Fatalf("unexpected %s status %d: %s", method, response.Code, response.Body.String())
+		}
+		var activity int64
+		if err := db.QueryRow("SELECT pending_activity_at FROM shares WHERE id = ?", pending.ID).Scan(&activity); err != nil {
+			t.Fatalf("read pending activity: %v", err)
+		}
+		if activity <= 1 {
+			t.Fatalf("%s did not touch pending activity: %d", method, activity)
+		}
+	}
+	assertTouched(http.MethodHead, bytes.NewReader(nil), "")
+	assertTouched(http.MethodPatch, bytes.NewReader([]byte("x")), "0")
+}
+
 func TestUploadRejectsFileOutsideManifest(t *testing.T) {
 	db, service := testDatabaseAndUploadService(t, 1, 10)
 	shareService := shares.New(db, shares.Limits{MaxFileSize: 10, MaxBatchSize: 10, MaxFiles: 1})
@@ -171,6 +208,9 @@ func TestTerminatedUploadReleasesManifestReservation(t *testing.T) {
 	}
 	handler := authenticatedHandler(service)
 	location := createManifestUpload(t, handler, 1, pending.ID, pending.ExpectedFiles[0].ID, "retry.txt", 1)
+	if _, err := db.Exec("UPDATE shares SET pending_activity_at = 1 WHERE id = ?", pending.ID); err != nil {
+		t.Fatalf("reset pending activity: %v", err)
+	}
 
 	request := httptest.NewRequest(http.MethodDelete, location, nil)
 	request = request.WithContext(withUser(request.Context(), 1))
@@ -180,11 +220,18 @@ func TestTerminatedUploadReleasesManifestReservation(t *testing.T) {
 	if response.Code != http.StatusNoContent {
 		t.Fatalf("expected termination status %d, got %d: %s", http.StatusNoContent, response.Code, response.Body.String())
 	}
+	var activity int64
+	if err := db.QueryRow("SELECT pending_activity_at FROM shares WHERE id = ?", pending.ID).Scan(&activity); err != nil {
+		t.Fatalf("read termination activity: %v", err)
+	}
+	if activity <= 1 {
+		t.Fatalf("termination did not touch pending activity: %d", activity)
+	}
 
 	createManifestUpload(t, handler, 1, pending.ID, pending.ExpectedFiles[0].ID, "retry.txt", 1)
 }
 
-func TestCompletedUploadCannotBeTerminated(t *testing.T) {
+func TestCompletedUploadIsUnavailableThroughTus(t *testing.T) {
 	db, service := testDatabaseAndUploadService(t, 1, 10)
 	shareService := shares.New(db, shares.Limits{MaxFileSize: 10, MaxBatchSize: 10, MaxFiles: 1})
 	pending, err := shareService.Create(context.Background(), 1, []shares.FileInput{{Name: "complete.txt", ContentType: "text/plain", SizeBytes: 1}})
@@ -200,8 +247,8 @@ func TestCompletedUploadCannotBeTerminated(t *testing.T) {
 	request.Header.Set("Tus-Resumable", "1.0.0")
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
-	if response.Code != http.StatusConflict {
-		t.Fatalf("expected completed upload termination status %d, got %d", http.StatusConflict, response.Code)
+	if response.Code != http.StatusNotFound {
+		t.Fatalf("expected completed upload status %d, got %d", http.StatusNotFound, response.Code)
 	}
 
 	active, err := shareService.GetPublic(context.Background(), pendingToken(t, db, pending.ID))
@@ -274,6 +321,24 @@ func TestShareCleanupRemovesCompletedAndIncompleteTusArtifacts(t *testing.T) {
 	incompleteLocation := createManifestUpload(t, handler, 1, pending.ID, pending.ExpectedFiles[1].ID, "incomplete.txt", 1)
 	completedID := filepath.Base(completedLocation)
 	incompleteID := filepath.Base(incompleteLocation)
+	old := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(filepath.Join(uploadDirectory, incompleteID), old, old); err != nil {
+		t.Fatalf("age incomplete artifact: %v", err)
+	}
+	resume := httptest.NewRequest(http.MethodHead, incompleteLocation, nil)
+	resume = resume.WithContext(withUser(resume.Context(), 1))
+	resume.Header.Set("Tus-Resumable", "1.0.0")
+	resumeResponse := httptest.NewRecorder()
+	handler.ServeHTTP(resumeResponse, resume)
+	if resumeResponse.Code != http.StatusOK {
+		t.Fatalf("expected resumed upload status %d, got %d", http.StatusOK, resumeResponse.Code)
+	}
+	if err := service.CleanupAbandoned(context.Background()); err != nil {
+		t.Fatalf("sweep live manifest upload: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(uploadDirectory, incompleteID)); err != nil {
+		t.Fatalf("mtime sweep removed live manifest upload: %v", err)
+	}
 
 	if _, err := shareService.QueueOwnerCleanup(context.Background(), 1, pending.ID); err != nil {
 		t.Fatalf("queue share cleanup: %v", err)
@@ -316,6 +381,28 @@ func TestShareCleanupRemovesCompletedAndIncompleteTusArtifacts(t *testing.T) {
 	}
 	if err := service.CleanupShares(context.Background()); err != nil {
 		t.Fatalf("repeat cleanup: %v", err)
+	}
+}
+
+func TestShareCleanupQueuesPendingBatchWithoutTusArtifacts(t *testing.T) {
+	db, service := testDatabaseAndUploadService(t, 1, 10)
+	shareService := shares.New(db, shares.Limits{MaxFileSize: 10, MaxBatchSize: 10, MaxFiles: 1})
+	pending, err := shareService.Create(context.Background(), 1, []shares.FileInput{{Name: "never-started.txt", ContentType: "text/plain", SizeBytes: 1}})
+	if err != nil {
+		t.Fatalf("create pending share: %v", err)
+	}
+	if _, err := db.Exec("UPDATE shares SET pending_activity_at = 1 WHERE id = ?", pending.ID); err != nil {
+		t.Fatalf("age pending share: %v", err)
+	}
+	if err := service.CleanupShares(context.Background()); err != nil {
+		t.Fatalf("clean abandoned pending share: %v", err)
+	}
+	var remaining int
+	if err := db.QueryRow("SELECT COUNT(*) FROM shares WHERE id = ?", pending.ID).Scan(&remaining); err != nil {
+		t.Fatalf("count remaining pending share: %v", err)
+	}
+	if remaining != 0 {
+		t.Fatalf("abandoned pending share remained: %d", remaining)
 	}
 }
 

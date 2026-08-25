@@ -3,6 +3,7 @@ package config
 import (
 	"net/netip"
 	"testing"
+	"time"
 )
 
 func TestDevelopmentAuthMustBeExplicitlyEnabled(t *testing.T) {
@@ -101,5 +102,24 @@ func TestShareCleanupIntervalMustBePositive(t *testing.T) {
 	t.Setenv("SHARE_CLEANUP_INTERVAL", "0s")
 	if _, err := Load(); err == nil {
 		t.Fatal("expected invalid share cleanup interval")
+	}
+}
+
+func TestUploadCleanupIntervalDefaultsAndMustBePositive(t *testing.T) {
+	t.Setenv("ABANDONED_UPLOAD_AGE", "")
+	t.Setenv("UPLOAD_CLEANUP_INTERVAL", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("load upload cleanup default: %v", err)
+	}
+	if cfg.UploadCleanupInterval != 15*time.Minute {
+		t.Fatalf("unexpected upload cleanup interval %s", cfg.UploadCleanupInterval)
+	}
+	if cfg.AbandonedUploadAge != 24*time.Hour {
+		t.Fatalf("unexpected abandoned upload age %s", cfg.AbandonedUploadAge)
+	}
+	t.Setenv("UPLOAD_CLEANUP_INTERVAL", "0s")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected invalid upload cleanup interval")
 	}
 }

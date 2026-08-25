@@ -186,7 +186,8 @@ func (service *Service) Create(ctx context.Context, ownerID int64, files []FileI
 	if err != nil {
 		return OwnerShare{}, fmt.Errorf("generate public token: %w", err)
 	}
-	expiresAt := service.now().Add(7 * 24 * time.Hour).Unix()
+	now := service.now()
+	expiresAt := now.Add(7 * 24 * time.Hour).Unix()
 
 	tx, err := service.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -195,9 +196,9 @@ func (service *Service) Create(ctx context.Context, ownerID int64, files []FileI
 	defer tx.Rollback()
 
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO shares (id, owner_id, public_token, title, expires_at, status)
-		VALUES (?, ?, ?, 'Shared files', ?, ?)
-	`, shareID, ownerID, token, expiresAt, StatusPending); err != nil {
+		INSERT INTO shares (id, owner_id, public_token, title, expires_at, status, pending_activity_at)
+		VALUES (?, ?, ?, 'Shared files', ?, ?, ?)
+	`, shareID, ownerID, token, expiresAt, StatusPending, now.UnixNano()); err != nil {
 		return OwnerShare{}, fmt.Errorf("create pending share: %w", err)
 	}
 
@@ -226,6 +227,7 @@ func (service *Service) Create(ctx context.Context, ownerID int64, files []FileI
 }
 
 func (service *Service) ReserveUpload(ctx context.Context, ownerID int64, shareID, expectedFileID, attemptID, name, fileType string, size int64) error {
+	now := service.now()
 	tx, err := service.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin upload reservation: %w", err)
@@ -260,10 +262,16 @@ func (service *Service) ReserveUpload(ctx context.Context, ownerID int64, shareI
 		return ErrConflict
 	}
 	if _, err := tx.ExecContext(ctx, `
-		UPDATE share_expected_files SET reserved_attempt_id = ?, reserved_at = unixepoch()
+		UPDATE share_expected_files SET reserved_attempt_id = ?, reserved_at = ?
 		WHERE id = ? AND reserved_attempt_id IS NULL
-	`, attemptID, expectedFileID); err != nil {
+	`, attemptID, now.Unix(), expectedFileID); err != nil {
 		return fmt.Errorf("reserve expected upload: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE shares SET pending_activity_at = MAX(pending_activity_at, ?)
+		WHERE id = ? AND owner_id = ? AND status = ? AND deleted_at IS NULL
+	`, now.UnixNano(), shareID, ownerID, StatusPending); err != nil {
+		return fmt.Errorf("touch pending share reservation: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit upload reservation: %w", err)
@@ -335,6 +343,7 @@ func (service *Service) ReleaseOrphanedUploads(ctx context.Context, before time.
 }
 
 func (service *Service) CompleteUpload(ctx context.Context, ownerID int64, shareID, expectedFileID string, file CompletedFile) error {
+	activityAt := service.now().UnixNano()
 	tx, err := service.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin upload completion: %w", err)
@@ -383,6 +392,12 @@ func (service *Service) CompleteUpload(ctx context.Context, ownerID int64, share
 		UPDATE share_expected_files SET completed_file_id = ? WHERE id = ?
 	`, file.ID, expectedFileID); err != nil {
 		return fmt.Errorf("complete expected file: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE shares SET pending_activity_at = MAX(pending_activity_at, ?)
+		WHERE id = ? AND owner_id = ? AND status = ? AND deleted_at IS NULL
+	`, activityAt, shareID, ownerID, StatusPending); err != nil {
+		return fmt.Errorf("touch pending share completion: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE shares
@@ -740,6 +755,87 @@ func (service *Service) QueueOwnerCleanup(ctx context.Context, ownerID int64, sh
 	return OwnerCleanup{ID: shareID, Status: StatusCleanupPending}, nil
 }
 
+func (service *Service) TouchUploadActivity(ctx context.Context, ownerID int64, shareID, expectedFileID, attemptID string) error {
+	now := service.now().UnixNano()
+	result, err := service.db.ExecContext(ctx, `
+		UPDATE shares
+		SET pending_activity_at = MAX(pending_activity_at, ?)
+		WHERE id = ? AND owner_id = ? AND status = ? AND deleted_at IS NULL
+		  AND EXISTS (
+			SELECT 1 FROM share_expected_files expected
+			WHERE expected.id = ? AND expected.share_id = shares.id
+			  AND expected.reserved_attempt_id = ? AND expected.completed_file_id IS NULL
+		  )
+	`, now, shareID, ownerID, StatusPending, expectedFileID, attemptID)
+	if err != nil {
+		return fmt.Errorf("touch pending upload activity: %w", err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("read pending upload activity update: %w", err)
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (service *Service) QueueAbandonedPending(ctx context.Context, maxIdle time.Duration) (int, error) {
+	if maxIdle <= 0 {
+		return 0, ErrInvalid
+	}
+	now := service.now()
+	tx, err := service.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("begin abandoned pending cleanup: %w", err)
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `
+		WITH abandoned AS (
+			SELECT id FROM shares
+			WHERE status = ? AND deleted_at IS NULL AND pending_activity_at <= ?
+			ORDER BY pending_activity_at, id
+			LIMIT 100
+		)
+		UPDATE shares
+		SET status = ?, deleted_at = ?, updated_at = ?
+		WHERE id IN (SELECT id FROM abandoned)
+		  AND status = ? AND deleted_at IS NULL AND pending_activity_at <= ?
+		RETURNING id
+	`, StatusPending, now.Add(-maxIdle).UnixNano(), StatusCleanupPending, now.Unix(), now.Unix(), StatusPending, now.Add(-maxIdle).UnixNano())
+	if err != nil {
+		return 0, fmt.Errorf("mark abandoned pending shares: %w", err)
+	}
+	var shareIDs []string
+	for rows.Next() {
+		var shareID string
+		if err := rows.Scan(&shareID); err != nil {
+			rows.Close()
+			return 0, fmt.Errorf("scan abandoned pending share: %w", err)
+		}
+		shareIDs = append(shareIDs, shareID)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, fmt.Errorf("mark abandoned pending shares: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return 0, fmt.Errorf("close abandoned pending shares: %w", err)
+	}
+	for _, shareID := range shareIDs {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO share_cleanup_jobs (share_id, reason, requested_at, not_before)
+			VALUES (?, 'abandoned_pending', ?, ?)
+		`, shareID, now.Unix(), now.Unix()); err != nil {
+			return 0, fmt.Errorf("queue abandoned pending share: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("commit abandoned pending cleanup: %w", err)
+	}
+	return len(shareIDs), nil
+}
+
 func (service *Service) DueCleanupJobs(ctx context.Context, before time.Time) ([]CleanupJob, error) {
 	rows, err := service.db.QueryContext(ctx, `
 		SELECT share_id, attempt_count
@@ -847,9 +943,10 @@ func (service *Service) UploadAvailable(ctx context.Context, ownerID int64, shar
 			FROM share_expected_files expected
 			JOIN shares ON shares.id = expected.share_id
 			WHERE expected.id = ? AND expected.share_id = ? AND expected.reserved_attempt_id = ?
-			  AND shares.owner_id = ? AND shares.deleted_at IS NULL
+			  AND expected.completed_file_id IS NULL
+			  AND shares.owner_id = ? AND shares.status = ? AND shares.deleted_at IS NULL
 		)
-	`, expectedFileID, shareID, attemptID, ownerID).Scan(&available)
+	`, expectedFileID, shareID, attemptID, ownerID, StatusPending).Scan(&available)
 	return err == nil && available
 }
 

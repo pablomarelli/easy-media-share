@@ -22,8 +22,8 @@ func TestOpenAppliesMigrationsIdempotently(t *testing.T) {
 		if err := db.QueryRow("SELECT COUNT(*) FROM schema_migrations").Scan(&migrations); err != nil {
 			t.Fatalf("count migrations: %v", err)
 		}
-		if migrations != 5 {
-			t.Fatalf("expected 5 migrations, got %d", migrations)
+		if migrations != 6 {
+			t.Fatalf("expected 6 migrations, got %d", migrations)
 		}
 
 		var status string
@@ -51,6 +51,13 @@ func TestOpenAppliesMigrationsIdempotently(t *testing.T) {
 			WHERE type = 'table' AND name = 'share_cleanup_jobs'
 		`).Scan(&cleanupTable); err != nil {
 			t.Fatalf("find share cleanup jobs table: %v", err)
+		}
+		var activityColumn string
+		if err := db.QueryRow(`
+			SELECT name FROM pragma_table_info('shares')
+			WHERE name = 'pending_activity_at'
+		`).Scan(&activityColumn); err != nil {
+			t.Fatalf("find pending activity column: %v", err)
 		}
 		if err := db.Close(); err != nil {
 			t.Fatalf("close database: %v", err)

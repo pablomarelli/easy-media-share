@@ -25,6 +25,7 @@ type Config struct {
 	MaxFilesPerDrop                 int
 	UploadChunkSize                 int64
 	AbandonedUploadAge              time.Duration
+	UploadCleanupInterval           time.Duration
 	ShareCleanupInterval            time.Duration
 	MaxConcurrentFileDownloadsPerIP int
 	MaxConcurrentZIPDownloadsPerIP  int
@@ -58,6 +59,10 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	uploadCleanupInterval, err := positiveDuration("UPLOAD_CLEANUP_INTERVAL", 15*time.Minute)
+	if err != nil {
+		return Config{}, err
+	}
 	shareCleanupInterval, err := positiveDuration("SHARE_CLEANUP_INTERVAL", time.Minute)
 	if err != nil {
 		return Config{}, err
@@ -85,6 +90,7 @@ func Load() (Config, error) {
 		MaxFilesPerDrop:                 maxFilesPerDrop,
 		UploadChunkSize:                 uploadChunkSize,
 		AbandonedUploadAge:              abandonedUploadAge,
+		UploadCleanupInterval:           uploadCleanupInterval,
 		ShareCleanupInterval:            shareCleanupInterval,
 		MaxConcurrentFileDownloadsPerIP: maxConcurrentFileDownloads,
 		MaxConcurrentZIPDownloadsPerIP:  maxConcurrentZIPDownloads,

@@ -99,7 +99,8 @@ func (service *Service) ServeHTTP(response http.ResponseWriter, request *http.Re
 	var terminated *tusd.FileInfo
 	if request.Method != http.MethodPost && request.Method != http.MethodOptions {
 		id := strings.Trim(strings.TrimPrefix(request.URL.Path, BasePath), "/")
-		if id == "" || strings.Contains(id, "/") || !service.ownsUpload(request.Context(), id) {
+		touchActivity := request.Method == http.MethodHead || request.Method == http.MethodPatch || request.Method == http.MethodDelete
+		if id == "" || strings.Contains(id, "/") || !service.ownsUpload(request.Context(), id, touchActivity) {
 			http.NotFound(response, request)
 			return
 		}
@@ -234,7 +235,7 @@ func (service *Service) completeStoredUpload(ctx context.Context, info tusd.File
 	})
 }
 
-func (service *Service) ownsUpload(ctx context.Context, id string) bool {
+func (service *Service) ownsUpload(ctx context.Context, id string, touchActivity bool) bool {
 	user, ok := auth.UserFromContext(ctx)
 	if !ok {
 		return false
@@ -244,18 +245,23 @@ func (service *Service) ownsUpload(ctx context.Context, id string) bool {
 		return false
 	}
 	info, err := upload.GetInfo(ctx)
-	return err == nil &&
-		info.MetaData["ownerId"] == strconv.FormatInt(user.ID, 10) &&
-		service.shares.UploadAvailable(
-			ctx,
-			user.ID,
-			info.MetaData["shareId"],
-			info.MetaData["expectedFileId"],
-			info.MetaData["uploadAttemptId"],
-		)
+	if err != nil || info.MetaData["ownerId"] != strconv.FormatInt(user.ID, 10) {
+		return false
+	}
+	if touchActivity {
+		return service.shares.TouchUploadActivity(
+			ctx, user.ID, info.MetaData["shareId"], info.MetaData["expectedFileId"], info.MetaData["uploadAttemptId"],
+		) == nil
+	}
+	return service.shares.UploadAvailable(
+		ctx, user.ID, info.MetaData["shareId"], info.MetaData["expectedFileId"], info.MetaData["uploadAttemptId"],
+	)
 }
 
 func (service *Service) CleanupShares(ctx context.Context) error {
+	if _, err := service.shares.QueueAbandonedPending(ctx, service.abandonedAge); err != nil {
+		return err
+	}
 	now := time.Now()
 	jobs, err := service.shares.DueCleanupJobs(ctx, now)
 	if err != nil {
@@ -368,25 +374,27 @@ func (service *Service) CleanupAbandoned(ctx context.Context) error {
 		if attemptID != "" {
 			presentAttempts[attemptID] = struct{}{}
 		}
-		ownerID, ownerErr := strconv.ParseInt(info.MetaData["ownerId"], 10, 64)
-		if info.MetaData["shareId"] != "" && (ownerErr != nil || !service.shares.UploadAvailable(
-			ctx,
-			ownerID,
-			info.MetaData["shareId"],
-			info.MetaData["expectedFileId"],
-			attemptID,
-		)) {
+		shareID := info.MetaData["shareId"]
+		if shareID != "" {
+			ownerID, ownerErr := strconv.ParseInt(info.MetaData["ownerId"], 10, 64)
+			if ownerErr != nil || !service.shares.UploadAvailable(ctx, ownerID, shareID, info.MetaData["expectedFileId"], attemptID) {
+				_ = lock.Unlock()
+				continue
+			}
+			if info.Offset >= info.Size {
+				err = service.completeStoredUpload(ctx, info)
+				_ = lock.Unlock()
+				if err != nil {
+					return fmt.Errorf("reconcile completed upload %s: %w", id, err)
+				}
+				continue
+			}
+			// Live manifest uploads are removed only by the atomic share inactivity transition.
 			_ = lock.Unlock()
 			continue
 		}
 		if info.Offset >= info.Size {
-			if info.MetaData["shareId"] != "" {
-				err = service.completeStoredUpload(ctx, info)
-			}
 			_ = lock.Unlock()
-			if err != nil {
-				return fmt.Errorf("reconcile completed upload %s: %w", id, err)
-			}
 			continue
 		}
 		stat, err := os.Stat(filepath.Join(service.directory, id))
