@@ -1,11 +1,19 @@
 import { useEffect, useEffectEvent, useRef, useState } from "react";
-import { NavLink, Route, Routes, useLocation, useParams } from "react-router";
+import {
+  NavLink,
+  Route,
+  Routes,
+  useLocation,
+  useNavigate,
+  useParams,
+} from "react-router";
 import Uppy from "@uppy/core";
 import Dashboard from "@uppy/react/dashboard";
 import Tus from "@uppy/tus";
 import "@uppy/core/css/style.min.css";
 import "@uppy/dashboard/css/style.min.css";
 import {
+  deleteShare,
   getCurrentUser,
   getOwnerShares,
   getPublicShare,
@@ -15,6 +23,7 @@ import {
   publicFileURL,
   rotateShareToken,
   setShareAccess,
+  APIError,
   type CurrentUser,
   type OwnerShare,
   type OwnerShareSummary,
@@ -83,6 +92,17 @@ function OwnerApp() {
       });
     return () => controller.abort();
   }, [ownerSharesVersion]);
+
+  useEffect(() => {
+    if (!ownerShares?.some((share) => share.status === "cleanup_pending")) {
+      return;
+    }
+    const timer = window.setInterval(
+      () => setOwnerSharesVersion((version) => version + 1),
+      5_000,
+    );
+    return () => window.clearInterval(timer);
+  }, [ownerShares]);
 
   return (
     <div className="app-shell">
@@ -267,6 +287,7 @@ function OwnerShares({ shares }: { shares: OwnerShareSummary[] }) {
     { value: "active", label: "Active" },
     { value: "revoked", label: "Revoked" },
     { value: "expired", label: "Expired" },
+    { value: "cleanup_pending", label: "Deleting" },
   ];
 
   return (
@@ -335,6 +356,7 @@ function formatShareDate(expiresAt: number | null) {
 
 function ShareDetail({ onUpdated }: { onUpdated: () => void }) {
   const { id = "" } = useParams();
+  const navigate = useNavigate();
   const [share, setShare] = useState<OwnerShare | null>(null);
   const [title, setTitle] = useState("");
   const [message, setMessage] = useState("");
@@ -351,6 +373,8 @@ function ShareDetail({ onUpdated }: { onUpdated: () => void }) {
   const [linkExpired, setLinkExpired] = useState(false);
   const [linkUncertain, setLinkUncertain] = useState(false);
   const [changingAccess, setChangingAccess] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteFeedback, setDeleteFeedback] = useState("");
   const [accessFeedback, setAccessFeedback] = useState<
     { kind: "status" | "error"; message: string } | undefined
   >();
@@ -598,11 +622,61 @@ function ShareDetail({ onUpdated }: { onUpdated: () => void }) {
     }
   };
 
+  const removeShare = async () => {
+    if (ownerOperation.current) return;
+    if (
+      !window.confirm(
+        "Permanently delete this share? Its public link will stop working immediately and its files cannot be recovered.",
+      )
+    ) {
+      return;
+    }
+    ownerOperation.current = true;
+    setDeleting(true);
+    setDeleteFeedback("");
+    try {
+      const cleanup = await deleteShare(id);
+      setShare((current) =>
+        current
+          ? {
+              ...current,
+              status: cleanup.status,
+              publicToken: undefined,
+              publicPath: undefined,
+            }
+          : current,
+      );
+      onUpdated();
+    } catch {
+      try {
+        const current = await getShare(id);
+        setShare(current);
+        if (current.status === "cleanup_pending") {
+          onUpdated();
+          return;
+        }
+        setDeleteFeedback("The share could not be deleted.");
+      } catch (error: unknown) {
+        if (error instanceof APIError && error.status === 404) {
+          onUpdated();
+          navigate("/", { replace: true });
+          return;
+        }
+        setDeleteFeedback(
+          "The deletion state could not be confirmed. Return to the dashboard and reload before trying again.",
+        );
+      }
+    } finally {
+      ownerOperation.current = false;
+      setDeleting(false);
+    }
+  };
+
   const displayStatus =
     linkExpired && (share.status === "active" || share.status === "revoked")
       ? "expired"
       : share.status;
-  const busy = saving || copying || rotating || changingAccess;
+  const busy = saving || copying || rotating || changingAccess || deleting;
 
   return (
     <section className="share-detail">
@@ -628,6 +702,12 @@ function ShareDetail({ onUpdated }: { onUpdated: () => void }) {
         <p className="share-detail-notice">
           This share is private. Reactivate it before expiration to restore the
           same public link.
+        </p>
+      )}
+      {displayStatus === "cleanup_pending" && (
+        <p className="share-detail-notice">
+          Deletion queued. The public link is private while files and metadata
+          are removed.
         </p>
       )}
       {share.publicPath && displayStatus === "active" && (
@@ -682,47 +762,57 @@ function ShareDetail({ onUpdated }: { onUpdated: () => void }) {
           )}
         </div>
       )}
-      <form className="share-editor" onSubmit={save}>
-        <label>
-          Title
-          <input
-            value={title}
-            maxLength={255}
-            onChange={(event) => setTitle(event.target.value)}
-          />
-        </label>
-        <label>
-          Message
-          <textarea
-            value={message}
-            maxLength={4000}
-            rows={6}
-            onChange={(event) => setMessage(event.target.value)}
-          />
-        </label>
-        <label>
-          Expiration
-          <input
-            type="datetime-local"
-            value={expiration}
-            disabled={noExpiration}
-            required={!noExpiration}
-            onChange={(event) => setExpiration(event.target.value)}
-          />
-        </label>
-        <label className="checkbox-field">
-          <input
-            type="checkbox"
-            checked={noExpiration}
-            onChange={(event) => setNoExpiration(event.target.checked)}
-          />
-          No expiration
-        </label>
-        {saveError && <p role="alert">{saveError}</p>}
-        <button type="submit" disabled={busy}>
-          {saving ? "Saving..." : "Save changes"}
-        </button>
-      </form>
+      {displayStatus !== "cleanup_pending" && (
+        <>
+          <div className="share-delete-actions">
+            <button type="button" disabled={busy} onClick={removeShare}>
+              {deleting ? "Deleting..." : "Permanently delete share"}
+            </button>
+            {deleteFeedback && <p role="alert">{deleteFeedback}</p>}
+          </div>
+          <form className="share-editor" onSubmit={save}>
+            <label>
+              Title
+              <input
+                value={title}
+                maxLength={255}
+                onChange={(event) => setTitle(event.target.value)}
+              />
+            </label>
+            <label>
+              Message
+              <textarea
+                value={message}
+                maxLength={4000}
+                rows={6}
+                onChange={(event) => setMessage(event.target.value)}
+              />
+            </label>
+            <label>
+              Expiration
+              <input
+                type="datetime-local"
+                value={expiration}
+                disabled={noExpiration}
+                required={!noExpiration}
+                onChange={(event) => setExpiration(event.target.value)}
+              />
+            </label>
+            <label className="checkbox-field">
+              <input
+                type="checkbox"
+                checked={noExpiration}
+                onChange={(event) => setNoExpiration(event.target.checked)}
+              />
+              No expiration
+            </label>
+            {saveError && <p role="alert">{saveError}</p>}
+            <button type="submit" disabled={busy}>
+              {saving ? "Saving..." : "Save changes"}
+            </button>
+          </form>
+        </>
+      )}
       <div className="share-detail-files">
         <h2>Files</h2>
         <p>

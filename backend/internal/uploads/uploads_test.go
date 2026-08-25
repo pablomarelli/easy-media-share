@@ -243,6 +243,128 @@ func TestCleanupReconcilesCompletedTusUpload(t *testing.T) {
 	}
 }
 
+func TestShareCleanupRemovesCompletedAndIncompleteTusArtifacts(t *testing.T) {
+	root := t.TempDir()
+	db, err := database.Open(context.Background(), filepath.Join(root, "app.db"))
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if _, err := db.Exec(`INSERT INTO users (id, external_id, username, email, display_name) VALUES (1, 'user-1', 'user', 'user@example.com', 'User')`); err != nil {
+		t.Fatalf("insert user: %v", err)
+	}
+	shareService := shares.New(db, shares.Limits{MaxFileSize: 10, MaxBatchSize: 20, MaxFiles: 2})
+	uploadDirectory := filepath.Join(root, "uploads")
+	service, err := uploads.New(uploadDirectory, uploads.Limits{
+		MaxFileSize: 10, MaxDropSize: 20, MaxFilesPerDrop: 2, ChunkSize: 5,
+	}, time.Hour, shareService)
+	if err != nil {
+		t.Fatalf("create upload service: %v", err)
+	}
+	pending, err := shareService.Create(context.Background(), 1, []shares.FileInput{
+		{Name: "complete.txt", ContentType: "text/plain", SizeBytes: 1},
+		{Name: "incomplete.txt", ContentType: "text/plain", SizeBytes: 1},
+	})
+	if err != nil {
+		t.Fatalf("create pending share: %v", err)
+	}
+	handler := authenticatedHandler(service)
+	completedLocation := createManifestUpload(t, handler, 1, pending.ID, pending.ExpectedFiles[0].ID, "complete.txt", 1)
+	completeUpload(t, handler, completedLocation, "x")
+	incompleteLocation := createManifestUpload(t, handler, 1, pending.ID, pending.ExpectedFiles[1].ID, "incomplete.txt", 1)
+	completedID := filepath.Base(completedLocation)
+	incompleteID := filepath.Base(incompleteLocation)
+
+	if _, err := shareService.QueueOwnerCleanup(context.Background(), 1, pending.ID); err != nil {
+		t.Fatalf("queue share cleanup: %v", err)
+	}
+	head := httptest.NewRequest(http.MethodHead, incompleteLocation, nil)
+	head = head.WithContext(withUser(head.Context(), 1))
+	head.Header.Set("Tus-Resumable", "1.0.0")
+	headResponse := httptest.NewRecorder()
+	handler.ServeHTTP(headResponse, head)
+	if headResponse.Code != http.StatusNotFound {
+		t.Fatalf("expected cleanup-pending upload status %d, got %d", http.StatusNotFound, headResponse.Code)
+	}
+	if err := service.CleanupAbandoned(context.Background()); err != nil {
+		t.Fatalf("abandoned cleanup should leave queued share artifacts to share cleanup: %v", err)
+	}
+	for _, id := range []string{completedID, incompleteID} {
+		for _, suffix := range []string{"", ".info"} {
+			if _, err := os.Stat(filepath.Join(uploadDirectory, id+suffix)); err != nil {
+				t.Fatalf("expected queued artifact %s%s: %v", id, suffix, err)
+			}
+		}
+	}
+
+	if err := service.CleanupShares(context.Background()); err != nil {
+		t.Fatalf("clean queued share: %v", err)
+	}
+	for _, id := range []string{completedID, incompleteID} {
+		for _, suffix := range []string{"", ".info"} {
+			if _, err := os.Stat(filepath.Join(uploadDirectory, id+suffix)); !os.IsNotExist(err) {
+				t.Fatalf("cleanup retained artifact %s%s: %v", id, suffix, err)
+			}
+		}
+	}
+	var sharesRemaining int
+	if err := db.QueryRow("SELECT COUNT(*) FROM shares WHERE id = ?", pending.ID).Scan(&sharesRemaining); err != nil {
+		t.Fatalf("count remaining shares: %v", err)
+	}
+	if sharesRemaining != 0 {
+		t.Fatalf("cleanup retained share metadata: %d", sharesRemaining)
+	}
+	if err := service.CleanupShares(context.Background()); err != nil {
+		t.Fatalf("repeat cleanup: %v", err)
+	}
+}
+
+func TestShareCleanupRejectsUnsafeStorageKeysAndRetainsJob(t *testing.T) {
+	root := t.TempDir()
+	db, err := database.Open(context.Background(), filepath.Join(root, "app.db"))
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if _, err := db.Exec(`INSERT INTO users (id, external_id, username, email, display_name) VALUES (1, 'user-1', 'user', 'user@example.com', 'User')`); err != nil {
+		t.Fatalf("insert user: %v", err)
+	}
+	shareService := shares.New(db, shares.Limits{MaxFileSize: 10, MaxBatchSize: 10, MaxFiles: 1})
+	service, err := uploads.New(filepath.Join(root, "uploads"), uploads.Limits{
+		MaxFileSize: 10, MaxDropSize: 10, MaxFilesPerDrop: 1, ChunkSize: 5,
+	}, time.Hour, shareService)
+	if err != nil {
+		t.Fatalf("create upload service: %v", err)
+	}
+	pending, err := shareService.Create(context.Background(), 1, []shares.FileInput{{Name: "file.txt", ContentType: "text/plain", SizeBytes: 1}})
+	if err != nil {
+		t.Fatalf("create share: %v", err)
+	}
+	if _, err := db.Exec(`
+		INSERT INTO files (id, owner_id, share_id, storage_key, original_name, content_type, size_bytes)
+		VALUES ('unsafe-file', 1, ?, '../sentinel', 'file.txt', 'text/plain', 1)
+	`, pending.ID); err != nil {
+		t.Fatalf("insert unsafe storage key: %v", err)
+	}
+	if _, err := shareService.QueueOwnerCleanup(context.Background(), 1, pending.ID); err != nil {
+		t.Fatalf("queue share cleanup: %v", err)
+	}
+	if err := service.CleanupShares(context.Background()); err == nil {
+		t.Fatal("expected unsafe storage key cleanup failure")
+	}
+	var jobs, attempts int
+	var notBefore int64
+	if err := db.QueryRow(`
+		SELECT COUNT(*), COALESCE(MAX(attempt_count), 0), COALESCE(MAX(not_before), 0)
+		FROM share_cleanup_jobs WHERE share_id = ?
+	`, pending.ID).Scan(&jobs, &attempts, &notBefore); err != nil {
+		t.Fatalf("count retained cleanup jobs: %v", err)
+	}
+	if jobs != 1 || attempts != 1 || notBefore <= time.Now().Unix() {
+		t.Fatalf("failed cleanup did not defer retry: jobs=%d attempts=%d not_before=%d", jobs, attempts, notBefore)
+	}
+}
+
 func TestFailedTusCreationReleasesManifestReservation(t *testing.T) {
 	root := t.TempDir()
 	db, err := database.Open(context.Background(), filepath.Join(root, "app.db"))

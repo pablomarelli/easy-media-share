@@ -25,7 +25,8 @@ export type ExpectedFile = ShareFileInput & {
   position: number;
 };
 
-export type OwnerShareStatus = "pending" | "active" | "revoked" | "expired";
+export type OwnerShareStatus =
+  "pending" | "active" | "revoked" | "expired" | "cleanup_pending";
 
 export type OwnerShare = {
   id: string;
@@ -65,6 +66,11 @@ export type OwnerAccess =
   | { status: "active"; publicToken: string; publicPath: string }
   | { status: "revoked"; publicToken: ""; publicPath: "" };
 
+export type OwnerCleanup = {
+  id: string;
+  status: "cleanup_pending";
+};
+
 export type PublicShare = {
   title: string;
   message: string;
@@ -76,6 +82,15 @@ export type PublicShare = {
     sizeBytes: number;
   }>;
 };
+
+export class APIError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+  }
+}
 
 export async function getCurrentUser(
   signal: AbortSignal,
@@ -130,7 +145,10 @@ export async function getShare(
     headers: { Accept: "application/json" },
   });
   if (!response.ok) {
-    throw new Error(`Share request failed with ${response.status}`);
+    throw new APIError(
+      `Share request failed with ${response.status}`,
+      response.status,
+    );
   }
   return (await response.json()) as OwnerShare;
 }
@@ -177,6 +195,17 @@ export async function setShareAccess(
     throw new Error(`Share access update failed with ${response.status}`);
   }
   return (await response.json()) as OwnerAccess;
+}
+
+export async function deleteShare(id: string): Promise<OwnerCleanup> {
+  const response = await fetch(`/api/shares/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+    headers: { Accept: "application/json" },
+  });
+  if (!response.ok) {
+    throw new Error(`Share deletion failed with ${response.status}`);
+  }
+  return (await response.json()) as OwnerCleanup;
 }
 
 export async function getOwnerShares(

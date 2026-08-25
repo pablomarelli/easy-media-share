@@ -96,3 +96,10 @@ func TestTrustedProxyCIDRs(t *testing.T) {
 		t.Fatal("expected malformed trusted proxy CIDR")
 	}
 }
+
+func TestShareCleanupIntervalMustBePositive(t *testing.T) {
+	t.Setenv("SHARE_CLEANUP_INTERVAL", "0s")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected invalid share cleanup interval")
+	}
+}

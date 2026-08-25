@@ -25,6 +25,7 @@ type Config struct {
 	MaxFilesPerDrop                 int
 	UploadChunkSize                 int64
 	AbandonedUploadAge              time.Duration
+	ShareCleanupInterval            time.Duration
 	MaxConcurrentFileDownloadsPerIP int
 	MaxConcurrentZIPDownloadsPerIP  int
 	TrustedProxyCIDRs               []netip.Prefix
@@ -57,6 +58,10 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	shareCleanupInterval, err := positiveDuration("SHARE_CLEANUP_INTERVAL", time.Minute)
+	if err != nil {
+		return Config{}, err
+	}
 	maxConcurrentFileDownloads, err := positiveInt("MAX_CONCURRENT_FILE_DOWNLOADS_PER_IP", 4)
 	if err != nil {
 		return Config{}, err
@@ -80,6 +85,7 @@ func Load() (Config, error) {
 		MaxFilesPerDrop:                 maxFilesPerDrop,
 		UploadChunkSize:                 uploadChunkSize,
 		AbandonedUploadAge:              abandonedUploadAge,
+		ShareCleanupInterval:            shareCleanupInterval,
 		MaxConcurrentFileDownloadsPerIP: maxConcurrentFileDownloads,
 		MaxConcurrentZIPDownloadsPerIP:  maxConcurrentZIPDownloads,
 		TrustedProxyCIDRs:               trustedProxyCIDRs,

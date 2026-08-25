@@ -5,6 +5,7 @@ import { App } from "./App";
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -39,6 +40,8 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: "Expired" }));
     expect(screen.getByText("Old files")).toBeInTheDocument();
     expect(screen.queryByText("Summer trip")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Deleting" }));
+    expect(screen.getByText("Deleting share")).toBeInTheDocument();
   });
 
   it("renders a client-side route", () => {
@@ -474,6 +477,173 @@ describe("App", () => {
       screen.queryByRole("button", { name: "Rotate link" }),
     ).not.toBeInTheDocument();
   });
+
+  it("permanently deletes a share and locks its controls", async () => {
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    const fetch = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation((input, init) => {
+        const url = String(input);
+        if (url.endsWith("/api/shares/share-1") && init?.method === "DELETE") {
+          return Promise.resolve(
+            Response.json(
+              { id: "share-1", status: "cleanup_pending" },
+              { status: 202 },
+            ),
+          );
+        }
+        if (url.endsWith("/api/shares/share-1")) {
+          return Promise.resolve(Response.json(ownerShare("public-token")));
+        }
+        if (url.endsWith("/api/shares")) {
+          return Promise.resolve(Response.json([]));
+        }
+        if (url.endsWith("/api/uploads/config")) {
+          return Promise.resolve(
+            Response.json({
+              maxFileSize: 10,
+              maxDropSize: 20,
+              maxFilesPerDrop: 2,
+              chunkSize: 5,
+            }),
+          );
+        }
+        return Promise.resolve(userResponse());
+      });
+
+    render(
+      <MemoryRouter initialEntries={["/shares/share-1"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: "Permanently delete share",
+      }),
+    );
+    expect(window.confirm).toHaveBeenCalledWith(
+      "Permanently delete this share? Its public link will stop working immediately and its files cannot be recovered.",
+    );
+    expect(await screen.findByText("cleanup_pending")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Deletion queued. The public link is private while files and metadata are removed.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByLabelText("Title")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Public link")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Permanently delete share" }),
+    ).not.toBeInTheDocument();
+    expect(fetch).toHaveBeenCalledWith("/api/shares/share-1", {
+      method: "DELETE",
+      headers: { Accept: "application/json" },
+    });
+  });
+
+  it("returns to the dashboard when an ambiguous deletion already finalized", async () => {
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    let detailLoads = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = String(input);
+      if (url.endsWith("/api/shares/share-1") && init?.method === "DELETE") {
+        return Promise.reject(new TypeError("connection lost"));
+      }
+      if (url.endsWith("/api/shares/share-1")) {
+        detailLoads += 1;
+        return detailLoads === 1
+          ? Promise.resolve(Response.json(ownerShare("public-token")))
+          : Promise.resolve(new Response(null, { status: 404 }));
+      }
+      if (url.endsWith("/api/shares")) {
+        return Promise.resolve(Response.json([]));
+      }
+      if (url.endsWith("/api/uploads/config")) {
+        return Promise.resolve(
+          Response.json({
+            maxFileSize: 10,
+            maxDropSize: 20,
+            maxFilesPerDrop: 2,
+            chunkSize: 5,
+          }),
+        );
+      }
+      return Promise.resolve(userResponse());
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/shares/share-1"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: "Permanently delete share",
+      }),
+    );
+    expect(
+      await screen.findByRole("heading", {
+        name: "Share without handing your files to someone else.",
+      }),
+    ).toBeInTheDocument();
+    expect(screen.queryByLabelText("Title")).not.toBeInTheDocument();
+  });
+
+  it("removes finalized cleanup entries from the dashboard", async () => {
+    vi.useFakeTimers();
+    let shareLoads = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url.endsWith("/api/shares")) {
+        shareLoads += 1;
+        return Promise.resolve(
+          Response.json(
+            shareLoads === 1
+              ? [
+                  {
+                    id: "cleanup-share",
+                    status: "cleanup_pending",
+                    title: "Deleting share",
+                    expiresAt: null,
+                    createdAt: 1,
+                    expectedFiles: 1,
+                    completedFiles: 1,
+                  },
+                ]
+              : [],
+          ),
+        );
+      }
+      if (url.endsWith("/api/uploads/config")) {
+        return Promise.resolve(
+          Response.json({
+            maxFileSize: 10,
+            maxDropSize: 20,
+            maxFilesPerDrop: 2,
+            chunkSize: 5,
+          }),
+        );
+      }
+      return Promise.resolve(userResponse());
+    });
+
+    render(
+      <MemoryRouter>
+        <App />
+      </MemoryRouter>,
+    );
+
+    await vi.waitFor(() =>
+      expect(screen.getByText("Deleting share")).toBeInTheDocument(),
+    );
+    await vi.advanceTimersByTimeAsync(5_000);
+    await vi.waitFor(() =>
+      expect(screen.queryByText("Deleting share")).not.toBeInTheDocument(),
+    );
+    expect(shareLoads).toBe(2);
+  });
 });
 
 function ownerShare(token: string) {
@@ -542,6 +712,15 @@ function mockAPI() {
             title: "Paused share",
             expiresAt: 1787788800,
             createdAt: 1785974401,
+            expectedFiles: 1,
+            completedFiles: 1,
+          },
+          {
+            id: "cleanup-share",
+            status: "cleanup_pending",
+            title: "Deleting share",
+            expiresAt: null,
+            createdAt: 1785974402,
             expectedFiles: 1,
             completedFiles: 1,
           },

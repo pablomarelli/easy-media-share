@@ -249,6 +249,83 @@ func TestCreateShareRequiresAuthentication(t *testing.T) {
 	if accessResponse.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected access status %d, got %d", http.StatusUnauthorized, accessResponse.StatusCode)
 	}
+	deleteResponse := requestBody(t, server, http.MethodDelete, "/api/shares/share-id", "")
+	defer deleteResponse.Body.Close()
+	if deleteResponse.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected deletion status %d, got %d", http.StatusUnauthorized, deleteResponse.StatusCode)
+	}
+}
+
+func TestOwnerDeletionImmediatelyMakesSharePrivateAndQueuesCleanup(t *testing.T) {
+	db, service, ownerServer := shareTestServer(t, 1)
+	pending, err := service.Create(context.Background(), 1, []shares.FileInput{{Name: "file.txt", ContentType: "text/plain", SizeBytes: 1}})
+	if err != nil {
+		t.Fatalf("create share: %v", err)
+	}
+	var token string
+	if err := db.QueryRow("SELECT public_token FROM shares WHERE id = ?", pending.ID).Scan(&token); err != nil {
+		t.Fatalf("load public token: %v", err)
+	}
+
+	deleted := requestBody(t, ownerServer, http.MethodDelete, "/api/shares/"+pending.ID, "")
+	defer deleted.Body.Close()
+	if deleted.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected deletion status %d, got %d", http.StatusAccepted, deleted.StatusCode)
+	}
+	var cleanup shares.OwnerCleanup
+	if err := json.NewDecoder(deleted.Body).Decode(&cleanup); err != nil {
+		t.Fatalf("decode cleanup response: %v", err)
+	}
+	if cleanup.ID != pending.ID || cleanup.Status != shares.StatusCleanupPending {
+		t.Fatalf("unexpected cleanup response: %#v", cleanup)
+	}
+
+	public := request(t, ownerServer, http.MethodGet, "/api/public/shares/"+token, "application/json")
+	defer public.Body.Close()
+	if public.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected deleted public status %d, got %d", http.StatusNotFound, public.StatusCode)
+	}
+	deletedFile := request(t, ownerServer, http.MethodGet, "/api/public/shares/"+token+"/files/file", "")
+	defer deletedFile.Body.Close()
+	deletedZIP := request(t, ownerServer, http.MethodGet, "/api/public/shares/"+token+"/download", "")
+	defer deletedZIP.Body.Close()
+	unknown := request(t, ownerServer, http.MethodGet, "/api/public/shares/unknown", "application/json")
+	defer unknown.Body.Close()
+	publicBody, _ := io.ReadAll(public.Body)
+	fileBody, _ := io.ReadAll(deletedFile.Body)
+	zipBody, _ := io.ReadAll(deletedZIP.Body)
+	unknownBody, _ := io.ReadAll(unknown.Body)
+	if deletedFile.StatusCode != http.StatusNotFound || deletedZIP.StatusCode != http.StatusNotFound ||
+		!bytes.Equal(publicBody, unknownBody) || !bytes.Equal(fileBody, unknownBody) || !bytes.Equal(zipBody, unknownBody) {
+		t.Fatalf("deleted public routes were distinguishable: page=%d file=%d zip=%d", public.StatusCode, deletedFile.StatusCode, deletedZIP.StatusCode)
+	}
+	detail := request(t, ownerServer, http.MethodGet, "/api/shares/"+pending.ID, "application/json")
+	defer detail.Body.Close()
+	var owner shares.OwnerShare
+	if err := json.NewDecoder(detail.Body).Decode(&owner); err != nil {
+		t.Fatalf("decode cleanup-pending share: %v", err)
+	}
+	if detail.StatusCode != http.StatusOK || owner.Status != shares.StatusCleanupPending {
+		t.Fatalf("unexpected cleanup-pending detail: status=%d share=%#v", detail.StatusCode, owner)
+	}
+
+	update := requestBody(t, ownerServer, http.MethodPatch, "/api/shares/"+pending.ID, `{"title":"Keep it"}`)
+	defer update.Body.Close()
+	if update.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected deleted update status %d, got %d", http.StatusNotFound, update.StatusCode)
+	}
+	repeated := requestBody(t, ownerServer, http.MethodDelete, "/api/shares/"+pending.ID, "")
+	defer repeated.Body.Close()
+	if repeated.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected idempotent deletion status %d, got %d", http.StatusAccepted, repeated.StatusCode)
+	}
+
+	_, _, otherOwnerServer := shareTestServerWithDatabase(t, db, service, 2)
+	otherDelete := requestBody(t, otherOwnerServer, http.MethodDelete, "/api/shares/"+pending.ID, "")
+	defer otherDelete.Body.Close()
+	if otherDelete.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected concealed deletion status %d, got %d", http.StatusNotFound, otherDelete.StatusCode)
+	}
 }
 
 func TestPublicFileDownloadSupportsRangesAndSafeNames(t *testing.T) {

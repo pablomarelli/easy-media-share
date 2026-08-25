@@ -67,6 +67,8 @@ func (handler *Handler) ServeHTTP(response http.ResponseWriter, request *http.Re
 		handler.owner(response, request)
 	case request.Method == http.MethodPatch && strings.HasPrefix(request.URL.Path, "/api/shares/"):
 		handler.updateOwner(response, request)
+	case request.Method == http.MethodDelete && strings.HasPrefix(request.URL.Path, "/api/shares/"):
+		handler.deleteOwner(response, request)
 	case request.Method == http.MethodPost && strings.HasPrefix(request.URL.Path, "/api/shares/") && strings.HasSuffix(request.URL.Path, "/rotate-token"):
 		handler.rotateOwnerToken(response, request)
 	case request.Method == http.MethodPut && strings.HasPrefix(request.URL.Path, "/api/shares/") && strings.HasSuffix(request.URL.Path, "/access"):
@@ -75,6 +77,28 @@ func (handler *Handler) ServeHTTP(response http.ResponseWriter, request *http.Re
 		handler.public(response, request)
 	default:
 		http.NotFound(response, request)
+	}
+}
+
+func (handler *Handler) deleteOwner(response http.ResponseWriter, request *http.Request) {
+	user, ok := auth.UserFromContext(request.Context())
+	if !ok {
+		writeError(response, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	id := strings.TrimPrefix(request.URL.Path, "/api/shares/")
+	if id == "" || strings.Contains(id, "/") {
+		http.NotFound(response, request)
+		return
+	}
+	cleanup, err := handler.service.QueueOwnerCleanup(request.Context(), user.ID, id)
+	switch {
+	case errors.Is(err, ErrNotFound):
+		http.NotFound(response, request)
+	case err != nil:
+		writeError(response, http.StatusInternalServerError, "could not delete share")
+	default:
+		writeJSON(response, http.StatusAccepted, cleanup)
 	}
 }
 

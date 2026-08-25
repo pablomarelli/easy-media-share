@@ -490,6 +490,62 @@ func TestOwnerCanRevokeAndReactivateShareAccess(t *testing.T) {
 	}
 }
 
+func TestOwnerCleanupIsDurableAndFinalizesMetadata(t *testing.T) {
+	db := openDatabase(t)
+	now := time.Date(2026, time.August, 25, 17, 0, 0, 0, time.UTC)
+	service := shares.New(db, shares.Limits{MaxFileSize: 10, MaxBatchSize: 20, MaxFiles: 2}, shares.WithClock(func() time.Time { return now }))
+	active := createActiveShare(t, service, 1, "file.txt", "cleanup-attempt", 4)
+
+	cleanup, err := service.QueueOwnerCleanup(context.Background(), 1, active.ID)
+	if err != nil {
+		t.Fatalf("queue owner cleanup: %v", err)
+	}
+	if cleanup.ID != active.ID || cleanup.Status != shares.StatusCleanupPending {
+		t.Fatalf("unexpected cleanup response: %#v", cleanup)
+	}
+	if _, err := service.QueueOwnerCleanup(context.Background(), 1, active.ID); err != nil {
+		t.Fatalf("repeat owner cleanup: %v", err)
+	}
+	if _, err := service.QueueOwnerCleanup(context.Background(), 2, active.ID); !errors.Is(err, shares.ErrNotFound) {
+		t.Fatalf("expected concealed cleanup ownership failure, got %v", err)
+	}
+	owner, err := service.GetOwner(context.Background(), 1, active.ID)
+	if err != nil || owner.Status != shares.StatusCleanupPending || owner.PublicPath != "" {
+		t.Fatalf("unexpected cleanup-pending owner share: %#v, %v", owner, err)
+	}
+	listed, err := service.ListOwner(context.Background(), 1, shares.StatusCleanupPending)
+	if err != nil || len(listed) != 1 || listed[0].ID != active.ID {
+		t.Fatalf("unexpected cleanup-pending list: %#v, %v", listed, err)
+	}
+	if _, err := service.GetPublic(context.Background(), active.PublicToken); !errors.Is(err, shares.ErrNotFound) {
+		t.Fatalf("expected cleanup-pending public denial, got %v", err)
+	}
+	jobs, err := service.DueCleanupJobs(context.Background(), now)
+	if err != nil || len(jobs) != 1 || jobs[0].ShareID != active.ID || len(jobs[0].StorageKeys) != 1 || jobs[0].StorageKeys[0] != "cleanup-attempt" || len(jobs[0].AttemptIDs) != 1 {
+		t.Fatalf("unexpected cleanup jobs: %#v, %v", jobs, err)
+	}
+	if err := service.FinalizeCleanup(context.Background(), active.ID); err != nil {
+		t.Fatalf("finalize cleanup: %v", err)
+	}
+	if _, err := service.GetOwner(context.Background(), 1, active.ID); !errors.Is(err, shares.ErrNotFound) {
+		t.Fatalf("expected finalized share removal, got %v", err)
+	}
+	listed, err = service.ListOwner(context.Background(), 1, "")
+	if err != nil || len(listed) != 0 {
+		t.Fatalf("finalized share remained in owner list: %#v, %v", listed, err)
+	}
+	var files, jobsRemaining int
+	if err := db.QueryRow("SELECT COUNT(*) FROM files WHERE share_id = ?", active.ID).Scan(&files); err != nil {
+		t.Fatalf("count remaining files: %v", err)
+	}
+	if err := db.QueryRow("SELECT COUNT(*) FROM share_cleanup_jobs WHERE share_id = ?", active.ID).Scan(&jobsRemaining); err != nil {
+		t.Fatalf("count remaining cleanup jobs: %v", err)
+	}
+	if files != 0 || jobsRemaining != 0 {
+		t.Fatalf("cleanup metadata remained: files=%d jobs=%d", files, jobsRemaining)
+	}
+}
+
 func openDatabase(t *testing.T) *sql.DB {
 	t.Helper()
 	db, err := database.Open(context.Background(), filepath.Join(t.TempDir(), "app.db"))

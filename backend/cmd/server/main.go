@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -89,7 +90,16 @@ func run() error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	go cleanupUploads(ctx, uploadService, cfg.AbandonedUploadAge)
+	var workers sync.WaitGroup
+	workers.Add(2)
+	go func() {
+		defer workers.Done()
+		cleanupUploads(ctx, uploadService, cfg.AbandonedUploadAge)
+	}()
+	go func() {
+		defer workers.Done()
+		cleanupShares(ctx, uploadService, cfg.ShareCleanupInterval)
+	}()
 
 	result := make(chan error, 1)
 	go func() {
@@ -97,19 +107,38 @@ func run() error {
 		result <- server.ListenAndServe()
 	}()
 
+	var serverErr, shutdownErr error
 	select {
 	case err := <-result:
-		if errors.Is(err, http.ErrServerClosed) {
-			return nil
+		if !errors.Is(err, http.ErrServerClosed) {
+			serverErr = err
 		}
-		return err
 	case <-ctx.Done():
+		shutdownContext, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		shutdownErr = server.Shutdown(shutdownContext)
+		cancel()
 	}
+	stop()
+	workers.Wait()
+	return errors.Join(serverErr, shutdownErr)
+}
 
-	shutdownContext, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	return server.Shutdown(shutdownContext)
+func cleanupShares(ctx context.Context, service *uploads.Service, interval time.Duration) {
+	if err := service.CleanupShares(ctx); err != nil {
+		slog.Error("clean deleted shares", "error", err)
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := service.CleanupShares(ctx); err != nil {
+				slog.Error("clean deleted shares", "error", err)
+			}
+		}
+	}
 }
 
 func cleanupUploads(ctx context.Context, service *uploads.Service, interval time.Duration) {

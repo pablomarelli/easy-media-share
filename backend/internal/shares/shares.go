@@ -15,10 +15,11 @@ import (
 )
 
 const (
-	StatusPending = "pending"
-	StatusActive  = "active"
-	StatusRevoked = "revoked"
-	StatusExpired = "expired"
+	StatusPending        = "pending"
+	StatusActive         = "active"
+	StatusRevoked        = "revoked"
+	StatusExpired        = "expired"
+	StatusCleanupPending = "cleanup_pending"
 )
 
 var (
@@ -88,6 +89,18 @@ type OwnerAccess struct {
 	Status      string `json:"status"`
 	PublicToken string `json:"publicToken"`
 	PublicPath  string `json:"publicPath"`
+}
+
+type OwnerCleanup struct {
+	ID     string `json:"id"`
+	Status string `json:"status"`
+}
+
+type CleanupJob struct {
+	ShareID     string
+	StorageKeys []string
+	AttemptIDs  []string
+	Attempts    int
 }
 
 type ExpirationUpdate struct {
@@ -260,8 +273,10 @@ func (service *Service) ReserveUpload(ctx context.Context, ownerID int64, shareI
 
 func (service *Service) ReleaseUpload(ctx context.Context, shareID, expectedFileID, attemptID string) error {
 	_, err := service.db.ExecContext(ctx, `
-		UPDATE share_expected_files SET reserved_attempt_id = NULL, reserved_at = NULL
+		UPDATE share_expected_files AS expected
+		SET reserved_attempt_id = NULL, reserved_at = NULL
 		WHERE id = ? AND share_id = ? AND reserved_attempt_id = ? AND completed_file_id IS NULL
+		  AND EXISTS (SELECT 1 FROM shares WHERE shares.id = expected.share_id AND shares.deleted_at IS NULL)
 	`, expectedFileID, shareID, attemptID)
 	if err != nil {
 		return fmt.Errorf("release expected upload: %w", err)
@@ -277,10 +292,12 @@ func (service *Service) ReleaseOrphanedUploads(ctx context.Context, before time.
 	defer tx.Rollback()
 
 	rows, err := tx.QueryContext(ctx, `
-		SELECT id, reserved_attempt_id
-		FROM share_expected_files
-		WHERE completed_file_id IS NULL AND reserved_attempt_id IS NOT NULL
-		  AND reserved_at < ?
+		SELECT expected.id, expected.reserved_attempt_id
+		FROM share_expected_files expected
+		JOIN shares ON shares.id = expected.share_id
+		WHERE expected.completed_file_id IS NULL AND expected.reserved_attempt_id IS NOT NULL
+		  AND shares.deleted_at IS NULL
+		  AND expected.reserved_at < ?
 	`, before.Unix())
 	if err != nil {
 		return fmt.Errorf("list orphaned uploads: %w", err)
@@ -400,9 +417,10 @@ func (service *Service) GetOwner(ctx context.Context, ownerID int64, shareID str
 		       shares.public_token, COUNT(expected.id), COUNT(expected.completed_file_id)
 		FROM shares
 		LEFT JOIN share_expected_files expected ON expected.share_id = shares.id
-		WHERE shares.id = ? AND shares.owner_id = ? AND shares.deleted_at IS NULL
+		WHERE shares.id = ? AND shares.owner_id = ?
+		  AND (shares.deleted_at IS NULL OR shares.status = ?)
 		GROUP BY shares.id
-	`, StatusActive, StatusRevoked, now, StatusExpired, shareID, ownerID).Scan(
+	`, StatusActive, StatusRevoked, now, StatusExpired, shareID, ownerID, StatusCleanupPending).Scan(
 		&share.ID, &share.Status, &share.Title, &share.Message, &expiresAt,
 		&token, &expectedFiles, &share.CompletedFiles,
 	)
@@ -468,7 +486,7 @@ func (service *Service) GetOwner(ctx context.Context, ownerID int64, shareID str
 }
 
 func (service *Service) ListOwner(ctx context.Context, ownerID int64, status string) ([]OwnerShareSummary, error) {
-	if status != "" && status != StatusPending && status != StatusActive && status != StatusRevoked && status != StatusExpired {
+	if status != "" && status != StatusPending && status != StatusActive && status != StatusRevoked && status != StatusExpired && status != StatusCleanupPending {
 		return nil, ErrInvalid
 	}
 	now := service.now().Unix()
@@ -489,14 +507,15 @@ func (service *Service) ListOwner(ctx context.Context, ownerID int64, status str
 		       END
 		FROM shares
 		LEFT JOIN share_expected_files expected ON expected.share_id = shares.id
-		WHERE shares.owner_id = ? AND shares.deleted_at IS NULL
+		WHERE shares.owner_id = ?
+		  AND (shares.deleted_at IS NULL OR shares.status = ?)
 		  AND (? = '' OR CASE
 		         WHEN shares.status IN (?, ?) AND shares.expires_at IS NOT NULL AND shares.expires_at <= ? THEN ?
 		         ELSE shares.status
 		       END = ?)
 		GROUP BY shares.id
 		ORDER BY shares.created_at DESC, shares.rowid DESC
-	`, StatusActive, StatusRevoked, now, StatusExpired, ownerID, status, StatusActive, StatusRevoked, now, StatusExpired, status)
+	`, StatusActive, StatusRevoked, now, StatusExpired, ownerID, StatusCleanupPending, status, StatusActive, StatusRevoked, now, StatusExpired, status)
 	if err != nil {
 		return nil, fmt.Errorf("list owner shares: %w", err)
 	}
@@ -681,6 +700,157 @@ func (service *Service) SetOwnerAccess(ctx context.Context, ownerID int64, share
 		access.PublicPath = "/s/" + token
 	}
 	return access, nil
+}
+
+func (service *Service) QueueOwnerCleanup(ctx context.Context, ownerID int64, shareID string) (OwnerCleanup, error) {
+	now := service.now().Unix()
+	tx, err := service.db.BeginTx(ctx, nil)
+	if err != nil {
+		return OwnerCleanup{}, fmt.Errorf("begin owner cleanup: %w", err)
+	}
+	defer tx.Rollback()
+	var status string
+	var deletedAt sql.NullInt64
+	err = tx.QueryRowContext(ctx, `
+		SELECT status, deleted_at FROM shares WHERE id = ? AND owner_id = ?
+	`, shareID, ownerID).Scan(&status, &deletedAt)
+	if errors.Is(err, sql.ErrNoRows) || deletedAt.Valid && status != StatusCleanupPending {
+		return OwnerCleanup{}, ErrNotFound
+	}
+	if err != nil {
+		return OwnerCleanup{}, fmt.Errorf("load share for cleanup: %w", err)
+	}
+	if status != StatusCleanupPending {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE shares SET status = ?, deleted_at = ?, updated_at = ?
+			WHERE id = ? AND owner_id = ? AND deleted_at IS NULL
+		`, StatusCleanupPending, now, now, shareID, ownerID); err != nil {
+			return OwnerCleanup{}, fmt.Errorf("mark share cleanup pending: %w", err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT OR IGNORE INTO share_cleanup_jobs (share_id, reason, requested_at, not_before)
+		VALUES (?, 'owner_delete', ?, ?)
+	`, shareID, now, now); err != nil {
+		return OwnerCleanup{}, fmt.Errorf("queue share cleanup: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return OwnerCleanup{}, fmt.Errorf("commit owner cleanup: %w", err)
+	}
+	return OwnerCleanup{ID: shareID, Status: StatusCleanupPending}, nil
+}
+
+func (service *Service) DueCleanupJobs(ctx context.Context, before time.Time) ([]CleanupJob, error) {
+	rows, err := service.db.QueryContext(ctx, `
+		SELECT share_id, attempt_count
+		FROM share_cleanup_jobs
+		WHERE not_before <= ?
+		ORDER BY requested_at, share_id
+		LIMIT 100
+	`, before.Unix())
+	if err != nil {
+		return nil, fmt.Errorf("list due share cleanups: %w", err)
+	}
+	var jobs []CleanupJob
+	for rows.Next() {
+		var job CleanupJob
+		if err := rows.Scan(&job.ShareID, &job.Attempts); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("scan due share cleanup: %w", err)
+		}
+		jobs = append(jobs, job)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("list due share cleanups: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("close due share cleanups: %w", err)
+	}
+	for index := range jobs {
+		keys, err := service.cleanupValues(ctx, `SELECT storage_key FROM files WHERE share_id = ?`, jobs[index].ShareID)
+		if err != nil {
+			return nil, fmt.Errorf("list cleanup storage keys: %w", err)
+		}
+		attempts, err := service.cleanupValues(ctx, `
+			SELECT reserved_attempt_id FROM share_expected_files
+			WHERE share_id = ? AND reserved_attempt_id IS NOT NULL
+		`, jobs[index].ShareID)
+		if err != nil {
+			return nil, fmt.Errorf("list cleanup upload attempts: %w", err)
+		}
+		jobs[index].StorageKeys = keys
+		jobs[index].AttemptIDs = attempts
+	}
+	return jobs, nil
+}
+
+func (service *Service) DeferCleanup(ctx context.Context, shareID string, attempts int, cause error, now time.Time) error {
+	shift := min(attempts, 9)
+	delay := min(5*time.Second*time.Duration(1<<shift), time.Hour)
+	message := cause.Error()
+	if len(message) > 1000 {
+		message = message[:1000]
+	}
+	_, err := service.db.ExecContext(ctx, `
+		UPDATE share_cleanup_jobs
+		SET attempt_count = attempt_count + 1, last_error = ?, not_before = ?
+		WHERE share_id = ?
+	`, message, now.Add(delay).Unix(), shareID)
+	if err != nil {
+		return fmt.Errorf("defer share cleanup: %w", err)
+	}
+	return nil
+}
+
+func (service *Service) cleanupValues(ctx context.Context, query, shareID string) ([]string, error) {
+	rows, err := service.db.QueryContext(ctx, query, shareID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var values []string
+	for rows.Next() {
+		var value string
+		if err := rows.Scan(&value); err != nil {
+			return nil, err
+		}
+		values = append(values, value)
+	}
+	return values, rows.Err()
+}
+
+func (service *Service) FinalizeCleanup(ctx context.Context, shareID string) error {
+	result, err := service.db.ExecContext(ctx, `
+		DELETE FROM shares
+		WHERE id = ? AND status = ?
+		  AND EXISTS (SELECT 1 FROM share_cleanup_jobs WHERE share_id = shares.id)
+	`, shareID, StatusCleanupPending)
+	if err != nil {
+		return fmt.Errorf("finalize share cleanup: %w", err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("read finalized share cleanup: %w", err)
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (service *Service) UploadAvailable(ctx context.Context, ownerID int64, shareID, expectedFileID, attemptID string) bool {
+	var available bool
+	err := service.db.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM share_expected_files expected
+			JOIN shares ON shares.id = expected.share_id
+			WHERE expected.id = ? AND expected.share_id = ? AND expected.reserved_attempt_id = ?
+			  AND shares.owner_id = ? AND shares.deleted_at IS NULL
+		)
+	`, expectedFileID, shareID, attemptID, ownerID).Scan(&available)
+	return err == nil && available
 }
 
 func (service *Service) GetPublic(ctx context.Context, token string) (PublicShare, error) {

@@ -39,6 +39,8 @@ type Service struct {
 	store        filestore.FileStore
 	locker       filelocker.FileLocker
 	handler      http.Handler
+	// A create has no tus lock yet, so cleanup cannot sweep between reservation and file creation.
+	cleanupBarrier chan struct{}
 }
 
 type creationReservation struct {
@@ -65,13 +67,15 @@ func New(directory string, limits Limits, abandonedAge time.Duration, shareServi
 	locker.UseIn(composer)
 
 	service := &Service{
-		directory:    directory,
-		limits:       limits,
-		abandonedAge: abandonedAge,
-		shares:       shareService,
-		store:        store,
-		locker:       locker,
+		directory:      directory,
+		limits:         limits,
+		abandonedAge:   abandonedAge,
+		shares:         shareService,
+		store:          store,
+		locker:         locker,
+		cleanupBarrier: make(chan struct{}, 1),
 	}
+	service.cleanupBarrier <- struct{}{}
 
 	handler, err := tusd.NewHandler(tusd.Config{
 		BasePath:                   BasePath,
@@ -110,6 +114,11 @@ func (service *Service) ServeHTTP(response http.ResponseWriter, request *http.Re
 		}
 	}
 	if request.Method == http.MethodPost {
+		if err := service.acquireCleanupBarrier(request.Context()); err != nil {
+			http.Error(response, "request canceled", http.StatusRequestTimeout)
+			return
+		}
+		defer service.releaseCleanupBarrier()
 		reservation := &creationReservation{}
 		request = request.WithContext(context.WithValue(request.Context(), creationReservationKey{}, reservation))
 		tracked := &statusWriter{ResponseWriter: response, status: http.StatusOK}
@@ -235,7 +244,97 @@ func (service *Service) ownsUpload(ctx context.Context, id string) bool {
 		return false
 	}
 	info, err := upload.GetInfo(ctx)
-	return err == nil && info.MetaData["ownerId"] == strconv.FormatInt(user.ID, 10)
+	return err == nil &&
+		info.MetaData["ownerId"] == strconv.FormatInt(user.ID, 10) &&
+		service.shares.UploadAvailable(
+			ctx,
+			user.ID,
+			info.MetaData["shareId"],
+			info.MetaData["expectedFileId"],
+			info.MetaData["uploadAttemptId"],
+		)
+}
+
+func (service *Service) CleanupShares(ctx context.Context) error {
+	now := time.Now()
+	jobs, err := service.shares.DueCleanupJobs(ctx, now)
+	if err != nil {
+		return err
+	}
+	var cleanupErrors []error
+	for _, job := range jobs {
+		err := service.cleanupShare(ctx, job)
+		if err == nil {
+			continue
+		}
+		if deferErr := service.shares.DeferCleanup(ctx, job.ShareID, job.Attempts, err, now); deferErr != nil {
+			err = errors.Join(err, deferErr)
+		}
+		cleanupErrors = append(cleanupErrors, err)
+	}
+	return errors.Join(cleanupErrors...)
+}
+
+func (service *Service) cleanupShare(ctx context.Context, job shares.CleanupJob) error {
+	if err := service.acquireCleanupBarrier(ctx); err != nil {
+		return err
+	}
+	defer service.releaseCleanupBarrier()
+	var cleanupErrors []error
+	ids := make(map[string]struct{}, len(job.StorageKeys)+len(job.AttemptIDs))
+	for _, storageKey := range job.StorageKeys {
+		ids[storageKey] = struct{}{}
+	}
+	for _, attemptID := range job.AttemptIDs {
+		ids[uploadIDFor(attemptID)] = struct{}{}
+	}
+	for id := range ids {
+		if err := service.removeUploadArtifacts(ctx, id); err != nil {
+			cleanupErrors = append(cleanupErrors, fmt.Errorf("clean share %s upload %s: %w", job.ShareID, id, err))
+		}
+	}
+	if err := errors.Join(cleanupErrors...); err != nil {
+		return err
+	}
+	if err := service.shares.FinalizeCleanup(ctx, job.ShareID); err != nil && !errors.Is(err, shares.ErrNotFound) {
+		return fmt.Errorf("finalize share %s cleanup: %w", job.ShareID, err)
+	}
+	return nil
+}
+
+func (service *Service) acquireCleanupBarrier(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-service.cleanupBarrier:
+		return nil
+	}
+}
+
+func (service *Service) releaseCleanupBarrier() {
+	service.cleanupBarrier <- struct{}{}
+}
+
+func (service *Service) removeUploadArtifacts(ctx context.Context, id string) error {
+	if id == "" || id == "." || id == ".." || filepath.Base(id) != id || strings.ContainsAny(id, `/\`) {
+		return errors.New("invalid upload storage key")
+	}
+	lock, err := service.locker.NewLock(id)
+	if err != nil {
+		return err
+	}
+	if err := lock.Lock(ctx, func() {}); err != nil {
+		return err
+	}
+	for _, path := range []string{
+		filepath.Join(service.directory, id),
+		filepath.Join(service.directory, id+".info"),
+	} {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return errors.Join(err, lock.Unlock())
+		}
+	}
+	return lock.Unlock()
 }
 
 func (service *Service) CleanupAbandoned(ctx context.Context) error {
@@ -268,6 +367,17 @@ func (service *Service) CleanupAbandoned(ctx context.Context) error {
 		attemptID := info.MetaData["uploadAttemptId"]
 		if attemptID != "" {
 			presentAttempts[attemptID] = struct{}{}
+		}
+		ownerID, ownerErr := strconv.ParseInt(info.MetaData["ownerId"], 10, 64)
+		if info.MetaData["shareId"] != "" && (ownerErr != nil || !service.shares.UploadAvailable(
+			ctx,
+			ownerID,
+			info.MetaData["shareId"],
+			info.MetaData["expectedFileId"],
+			attemptID,
+		)) {
+			_ = lock.Unlock()
+			continue
 		}
 		if info.Offset >= info.Size {
 			if info.MetaData["shareId"] != "" {
