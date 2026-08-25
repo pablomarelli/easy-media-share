@@ -158,6 +158,47 @@ func TestShareHTTPVisibilityAndOwnership(t *testing.T) {
 	if newPublic.StatusCode != http.StatusOK {
 		t.Fatalf("expected rotated token status %d, got %d", http.StatusOK, newPublic.StatusCode)
 	}
+	revoke := requestBody(t, ownerServer, http.MethodPut, "/api/shares/"+pending.ID+"/access", `{"status":"revoked"}`)
+	defer revoke.Body.Close()
+	if revoke.StatusCode != http.StatusOK {
+		t.Fatalf("expected revoke status %d, got %d", http.StatusOK, revoke.StatusCode)
+	}
+	var revoked shares.OwnerAccess
+	if err := json.NewDecoder(revoke.Body).Decode(&revoked); err != nil {
+		t.Fatalf("decode revoked access: %v", err)
+	}
+	if revoked.Status != shares.StatusRevoked || revoked.PublicToken != "" || revoked.PublicPath != "" {
+		t.Fatalf("unexpected revoked access: %#v", revoked)
+	}
+	revokedPublic := request(t, ownerServer, http.MethodGet, "/api/public/shares/"+rotated.PublicToken, "application/json")
+	defer revokedPublic.Body.Close()
+	if revokedPublic.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected revoked public status %d, got %d", http.StatusNotFound, revokedPublic.StatusCode)
+	}
+	reactivate := requestBody(t, ownerServer, http.MethodPut, "/api/shares/"+pending.ID+"/access", `{"status":"active"}`)
+	defer reactivate.Body.Close()
+	var reactivated shares.OwnerAccess
+	if err := json.NewDecoder(reactivate.Body).Decode(&reactivated); err != nil {
+		t.Fatalf("decode reactivated access: %v", err)
+	}
+	if reactivate.StatusCode != http.StatusOK || reactivated.Status != shares.StatusActive || reactivated.PublicToken != rotated.PublicToken {
+		t.Fatalf("unexpected reactivated access: status %d, %#v", reactivate.StatusCode, reactivated)
+	}
+	invalidAccess := requestBody(t, ownerServer, http.MethodPut, "/api/shares/"+pending.ID+"/access", `{"status":"pending"}`)
+	defer invalidAccess.Body.Close()
+	if invalidAccess.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected invalid access status %d, got %d", http.StatusBadRequest, invalidAccess.StatusCode)
+	}
+	malformedAccess := requestBody(t, ownerServer, http.MethodPut, "/api/shares/access", `{"status":"revoked"}`)
+	defer malformedAccess.Body.Close()
+	if malformedAccess.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected malformed access status %d, got %d", http.StatusNotFound, malformedAccess.StatusCode)
+	}
+	malformedRotation := requestBody(t, ownerServer, http.MethodPost, "/api/shares/rotate-token", "")
+	defer malformedRotation.Body.Close()
+	if malformedRotation.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected malformed rotation status %d, got %d", http.StatusNotFound, malformedRotation.StatusCode)
+	}
 	invalidUpdate := requestBody(t, ownerServer, http.MethodPatch, "/api/shares/"+pending.ID, `{"unknown":true}`)
 	defer invalidUpdate.Body.Close()
 	if invalidUpdate.StatusCode != http.StatusBadRequest {
@@ -172,6 +213,11 @@ func TestShareHTTPVisibilityAndOwnership(t *testing.T) {
 	defer otherRotation.Body.Close()
 	if otherRotation.StatusCode != http.StatusNotFound {
 		t.Fatalf("expected concealed rotation status %d, got %d", http.StatusNotFound, otherRotation.StatusCode)
+	}
+	otherAccess := requestBody(t, otherOwnerServer, http.MethodPut, "/api/shares/"+pending.ID+"/access", `{"status":"revoked"}`)
+	defer otherAccess.Body.Close()
+	if otherAccess.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected concealed access status %d, got %d", http.StatusNotFound, otherAccess.StatusCode)
 	}
 }
 
@@ -197,6 +243,11 @@ func TestCreateShareRequiresAuthentication(t *testing.T) {
 	defer rotateResponse.Body.Close()
 	if rotateResponse.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected rotation status %d, got %d", http.StatusUnauthorized, rotateResponse.StatusCode)
+	}
+	accessResponse := requestBody(t, server, http.MethodPut, "/api/shares/share-id/access", `{"status":"revoked"}`)
+	defer accessResponse.Body.Close()
+	if accessResponse.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected access status %d, got %d", http.StatusUnauthorized, accessResponse.StatusCode)
 	}
 }
 

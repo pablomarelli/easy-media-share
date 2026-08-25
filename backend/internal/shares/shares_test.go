@@ -422,6 +422,74 @@ func TestOwnerCanRotateAnActiveShareToken(t *testing.T) {
 	}
 }
 
+func TestOwnerCanRevokeAndReactivateShareAccess(t *testing.T) {
+	db := openDatabase(t)
+	now := time.Date(2026, time.August, 25, 15, 0, 0, 0, time.UTC)
+	service := shares.New(db, shares.Limits{MaxFileSize: 10, MaxBatchSize: 20, MaxFiles: 2}, shares.WithClock(func() time.Time { return now }))
+	active := createActiveShare(t, service, 1, "file.txt", "revoked-file", 4)
+
+	revoked, err := service.SetOwnerAccess(context.Background(), 1, active.ID, shares.StatusRevoked)
+	if err != nil {
+		t.Fatalf("revoke active share: %v", err)
+	}
+	if revoked.Status != shares.StatusRevoked || revoked.PublicToken != "" || revoked.PublicPath != "" {
+		t.Fatalf("unexpected revoked access: %#v", revoked)
+	}
+	owner, err := service.GetOwner(context.Background(), 1, active.ID)
+	if err != nil || owner.Status != shares.StatusRevoked || owner.PublicPath != "" || owner.ExpiresAt == nil || *owner.ExpiresAt != *active.ExpiresAt {
+		t.Fatalf("unexpected revoked owner share: %#v, %v", owner, err)
+	}
+	if _, err := service.GetPublic(context.Background(), active.PublicToken); !errors.Is(err, shares.ErrNotFound) {
+		t.Fatalf("expected revoked public page to be hidden, got %v", err)
+	}
+	if _, err := service.GetPublicFile(context.Background(), active.PublicToken, "revoked-file"); !errors.Is(err, shares.ErrNotFound) {
+		t.Fatalf("expected revoked public file to be hidden, got %v", err)
+	}
+	if _, err := service.GetPublicDownloads(context.Background(), active.PublicToken); !errors.Is(err, shares.ErrNotFound) {
+		t.Fatalf("expected revoked public ZIP to be hidden, got %v", err)
+	}
+	if _, err := service.SetOwnerAccess(context.Background(), 1, active.ID, shares.StatusRevoked); err != nil {
+		t.Fatalf("repeat revocation: %v", err)
+	}
+
+	reactivated, err := service.SetOwnerAccess(context.Background(), 1, active.ID, shares.StatusActive)
+	if err != nil {
+		t.Fatalf("reactivate revoked share: %v", err)
+	}
+	if reactivated.Status != shares.StatusActive || reactivated.PublicToken != active.PublicToken || reactivated.PublicPath != active.PublicPath {
+		t.Fatalf("unexpected reactivated access: %#v", reactivated)
+	}
+	if _, err := service.GetPublic(context.Background(), active.PublicToken); err != nil {
+		t.Fatalf("load reactivated public share: %v", err)
+	}
+	if _, err := service.SetOwnerAccess(context.Background(), 2, active.ID, shares.StatusRevoked); !errors.Is(err, shares.ErrNotFound) {
+		t.Fatalf("expected concealed access ownership failure, got %v", err)
+	}
+
+	if _, err := service.SetOwnerAccess(context.Background(), 1, active.ID, shares.StatusRevoked); err != nil {
+		t.Fatalf("revoke before expiration: %v", err)
+	}
+	now = time.Unix(*active.ExpiresAt, 0)
+	expired, err := service.GetOwner(context.Background(), 1, active.ID)
+	if err != nil || expired.Status != shares.StatusExpired {
+		t.Fatalf("expected revoked share to expire: %#v, %v", expired, err)
+	}
+	listed, err := service.ListOwner(context.Background(), 1, shares.StatusExpired)
+	if err != nil || len(listed) != 1 || listed[0].ID != active.ID {
+		t.Fatalf("expected revoked share in expired filter: %#v, %v", listed, err)
+	}
+	if _, err := service.SetOwnerAccess(context.Background(), 1, active.ID, shares.StatusActive); !errors.Is(err, shares.ErrConflict) {
+		t.Fatalf("expected expired reactivation conflict, got %v", err)
+	}
+	future := now.Add(time.Hour).Unix()
+	restored, err := service.UpdateOwner(context.Background(), 1, active.ID, shares.ShareUpdate{
+		ExpiresAt: shares.ExpirationUpdate{Set: true, Value: &future},
+	})
+	if err != nil || restored.Status != shares.StatusActive || restored.PublicToken != active.PublicToken {
+		t.Fatalf("restore expired revoked share: %#v, %v", restored, err)
+	}
+}
+
 func openDatabase(t *testing.T) *sql.DB {
 	t.Helper()
 	db, err := database.Open(context.Background(), filepath.Join(t.TempDir(), "app.db"))

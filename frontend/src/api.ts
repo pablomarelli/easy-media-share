@@ -25,9 +25,11 @@ export type ExpectedFile = ShareFileInput & {
   position: number;
 };
 
+export type OwnerShareStatus = "pending" | "active" | "revoked" | "expired";
+
 export type OwnerShare = {
   id: string;
-  status: "pending" | "active" | "expired";
+  status: OwnerShareStatus;
   title: string;
   message: string;
   expiresAt: number | null;
@@ -39,7 +41,7 @@ export type OwnerShare = {
 
 export type OwnerShareSummary = {
   id: string;
-  status: "pending" | "active" | "expired";
+  status: OwnerShareStatus;
   title: string;
   expiresAt: number | null;
   createdAt: number;
@@ -58,6 +60,10 @@ export type OwnerPublicLink = {
   publicToken: string;
   publicPath: string;
 };
+
+export type OwnerAccess =
+  | { status: "active"; publicToken: string; publicPath: string }
+  | { status: "revoked"; publicToken: ""; publicPath: "" };
 
 export type PublicShare = {
   title: string;
@@ -156,6 +162,21 @@ export async function rotateShareToken(id: string): Promise<OwnerPublicLink> {
     throw new Error(`Share token rotation failed with ${response.status}`);
   }
   return (await response.json()) as OwnerPublicLink;
+}
+
+export async function setShareAccess(
+  id: string,
+  status: OwnerAccess["status"],
+): Promise<OwnerAccess> {
+  const response = await fetch(`/api/shares/${encodeURIComponent(id)}/access`, {
+    method: "PUT",
+    headers: { Accept: "application/json", "Content-Type": "application/json" },
+    body: JSON.stringify({ status }),
+  });
+  if (!response.ok) {
+    throw new Error(`Share access update failed with ${response.status}`);
+  }
+  return (await response.json()) as OwnerAccess;
 }
 
 export async function getOwnerShares(

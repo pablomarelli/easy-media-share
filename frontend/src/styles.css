@@ -418,6 +418,10 @@ h1 {
   color: #9a332b;
 }
 
+.share-state--revoked {
+  color: #8a5b18;
+}
+
 .share-summary {
   display: grid;
   gap: 0.35rem;
@@ -525,6 +529,34 @@ h1 {
 }
 
 .share-link-panel p {
+  margin: 0;
+}
+
+.share-access-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 1rem;
+  max-width: 760px;
+  margin-top: 1rem;
+}
+
+.share-access-actions button {
+  padding: 0.65rem 0.85rem;
+  color: #9a332b;
+  background: transparent;
+  border: 1px solid currentcolor;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.share-access-actions button:disabled {
+  cursor: wait;
+  opacity: 0.55;
+}
+
+.share-access-actions p {
   margin: 0;
 }
 

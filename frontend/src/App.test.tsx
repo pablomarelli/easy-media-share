@@ -34,6 +34,8 @@ describe("App", () => {
       await screen.findByRole("heading", { name: "Your shares" }),
     ).toBeInTheDocument();
     expect(screen.getByText("Summer trip")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Revoked" }));
+    expect(screen.getByText("Paused share")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Expired" }));
     expect(screen.getByText("Old files")).toBeInTheDocument();
     expect(screen.queryByText("Summer trip")).not.toBeInTheDocument();
@@ -313,6 +315,71 @@ describe("App", () => {
     );
   });
 
+  it("revokes and reactivates the same share link", async () => {
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    let access = "active";
+    const fetch = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation((input, init) => {
+        const url = String(input);
+        if (
+          url.endsWith("/api/shares/share-1/access") &&
+          init?.method === "PUT"
+        ) {
+          const requested = JSON.parse(String(init.body)) as { status: string };
+          access = requested.status;
+          return Promise.resolve(
+            Response.json({
+              status: access,
+              publicToken: access === "active" ? "same-token" : "",
+              publicPath: access === "active" ? "/s/same-token" : "",
+            }),
+          );
+        }
+        if (url.endsWith("/api/shares/share-1")) {
+          return Promise.resolve(
+            Response.json({ ...ownerShare("same-token"), status: access }),
+          );
+        }
+        if (url.endsWith("/api/shares"))
+          return Promise.resolve(Response.json([]));
+        if (url.endsWith("/api/uploads/config")) {
+          return Promise.resolve(
+            Response.json({
+              maxFileSize: 10,
+              maxDropSize: 20,
+              maxFilesPerDrop: 2,
+              chunkSize: 5,
+            }),
+          );
+        }
+        return Promise.resolve(userResponse());
+      });
+
+    render(
+      <MemoryRouter initialEntries={["/shares/share-1"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Revoke access" }),
+    );
+    expect(await screen.findByText("revoked")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Public link")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Reactivate share" }));
+    expect(await screen.findByLabelText("Public link")).toHaveValue(
+      `${window.location.origin}/s/same-token`,
+    );
+    expect(fetch).toHaveBeenCalledWith(
+      "/api/shares/share-1/access",
+      expect.objectContaining({
+        method: "PUT",
+        body: JSON.stringify({ status: "active" }),
+      }),
+    );
+  });
+
   it("hides stale link controls when an active share reaches expiration", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
       const url = String(input);
@@ -466,6 +533,15 @@ function mockAPI() {
             title: "Old files",
             expiresAt: 1786579200,
             createdAt: 1785974400,
+            expectedFiles: 1,
+            completedFiles: 1,
+          },
+          {
+            id: "revoked-share",
+            status: "revoked",
+            title: "Paused share",
+            expiresAt: 1787788800,
+            createdAt: 1785974401,
             expectedFiles: 1,
             completedFiles: 1,
           },

@@ -39,6 +39,8 @@ func (handler *Handler) ServeHTTP(response http.ResponseWriter, request *http.Re
 		handler.updateOwner(response, request)
 	case request.Method == http.MethodPost && strings.HasPrefix(request.URL.Path, "/api/shares/") && strings.HasSuffix(request.URL.Path, "/rotate-token"):
 		handler.rotateOwnerToken(response, request)
+	case request.Method == http.MethodPut && strings.HasPrefix(request.URL.Path, "/api/shares/") && strings.HasSuffix(request.URL.Path, "/access"):
+		handler.setOwnerAccess(response, request)
 	case (request.Method == http.MethodGet || request.Method == http.MethodHead) && strings.HasPrefix(request.URL.Path, "/api/public/shares/"):
 		handler.public(response, request)
 	default:
@@ -151,8 +153,8 @@ func (handler *Handler) rotateOwnerToken(response http.ResponseWriter, request *
 		writeError(response, http.StatusUnauthorized, "authentication required")
 		return
 	}
-	id := strings.TrimSuffix(strings.TrimPrefix(request.URL.Path, "/api/shares/"), "/rotate-token")
-	if id == "" || strings.Contains(id, "/") {
+	id, ok := ownerActionID(request.URL.Path, "rotate-token")
+	if !ok {
 		http.NotFound(response, request)
 		return
 	}
@@ -167,6 +169,53 @@ func (handler *Handler) rotateOwnerToken(response http.ResponseWriter, request *
 	default:
 		writeJSON(response, http.StatusOK, share)
 	}
+}
+
+func (handler *Handler) setOwnerAccess(response http.ResponseWriter, request *http.Request) {
+	user, ok := auth.UserFromContext(request.Context())
+	if !ok {
+		writeError(response, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	id, ok := ownerActionID(request.URL.Path, "access")
+	if !ok {
+		http.NotFound(response, request)
+		return
+	}
+	var input struct {
+		Status string `json:"status"`
+	}
+	decoder := json.NewDecoder(io.LimitReader(request.Body, 1<<20))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&input); err != nil {
+		writeError(response, http.StatusBadRequest, "invalid share access")
+		return
+	}
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		writeError(response, http.StatusBadRequest, "invalid share access")
+		return
+	}
+	access, err := handler.service.SetOwnerAccess(request.Context(), user.ID, id, input.Status)
+	switch {
+	case errors.Is(err, ErrInvalid):
+		writeError(response, http.StatusBadRequest, "invalid share access")
+	case errors.Is(err, ErrNotFound):
+		http.NotFound(response, request)
+	case errors.Is(err, ErrConflict):
+		writeError(response, http.StatusConflict, "share access cannot be changed")
+	case err != nil:
+		writeError(response, http.StatusInternalServerError, "could not change share access")
+	default:
+		writeJSON(response, http.StatusOK, access)
+	}
+}
+
+func ownerActionID(path, action string) (string, bool) {
+	parts := strings.Split(strings.TrimPrefix(path, "/api/shares/"), "/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] != action {
+		return "", false
+	}
+	return parts[0], true
 }
 
 func decodeShareUpdate(request *http.Request) (ShareUpdate, error) {

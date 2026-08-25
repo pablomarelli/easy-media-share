@@ -14,6 +14,7 @@ import {
   publicDownloadAllURL,
   publicFileURL,
   rotateShareToken,
+  setShareAccess,
   type CurrentUser,
   type OwnerShare,
   type OwnerShareSummary,
@@ -230,14 +231,41 @@ type OwnerShareFilter = "all" | OwnerShareSummary["status"];
 
 function OwnerShares({ shares }: { shares: OwnerShareSummary[] }) {
   const [filter, setFilter] = useState<OwnerShareFilter>("all");
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const nextExpiration = Math.min(
+      ...shares
+        .filter(
+          (share) =>
+            (share.status === "active" || share.status === "revoked") &&
+            share.expiresAt !== null &&
+            share.expiresAt * 1000 > now,
+        )
+        .map((share) => share.expiresAt! * 1000),
+    );
+    if (!Number.isFinite(nextExpiration)) return;
+    const timer = window.setTimeout(
+      () => setNow(Date.now()),
+      Math.min(Math.max(0, nextExpiration - Date.now()), 2_147_483_647),
+    );
+    return () => window.clearTimeout(timer);
+  }, [now, shares]);
+  const effectiveShares = shares.map((share) =>
+    (share.status === "active" || share.status === "revoked") &&
+    share.expiresAt !== null &&
+    share.expiresAt * 1000 <= now
+      ? { ...share, status: "expired" as const, publicPath: undefined }
+      : share,
+  );
   const visibleShares =
     filter === "all"
-      ? shares
-      : shares.filter((share) => share.status === filter);
+      ? effectiveShares
+      : effectiveShares.filter((share) => share.status === filter);
   const filters: Array<{ value: OwnerShareFilter; label: string }> = [
     { value: "all", label: "All" },
     { value: "pending", label: "Pending" },
     { value: "active", label: "Active" },
+    { value: "revoked", label: "Revoked" },
     { value: "expired", label: "Expired" },
   ];
 
@@ -261,7 +289,8 @@ function OwnerShares({ shares }: { shares: OwnerShareSummary[] }) {
               <span aria-hidden="true">
                 {value === "all"
                   ? shares.length
-                  : shares.filter((share) => share.status === value).length}
+                  : effectiveShares.filter((share) => share.status === value)
+                      .length}
               </span>
             </button>
           ))}
@@ -321,7 +350,11 @@ function ShareDetail({ onUpdated }: { onUpdated: () => void }) {
   const [copying, setCopying] = useState(false);
   const [linkExpired, setLinkExpired] = useState(false);
   const [linkUncertain, setLinkUncertain] = useState(false);
-  const linkOperation = useRef(false);
+  const [changingAccess, setChangingAccess] = useState(false);
+  const [accessFeedback, setAccessFeedback] = useState<
+    { kind: "status" | "error"; message: string } | undefined
+  >();
+  const ownerOperation = useRef(false);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -346,7 +379,12 @@ function ShareDetail({ onUpdated }: { onUpdated: () => void }) {
 
   useEffect(() => {
     setLinkExpired(false);
-    if (share?.status !== "active" || share.expiresAt === null) return;
+    if (
+      (share?.status !== "active" && share?.status !== "revoked") ||
+      share.expiresAt === null
+    ) {
+      return;
+    }
     let timer: number | undefined;
     const checkExpiration = () => {
       const remaining = share.expiresAt! * 1000 - Date.now();
@@ -374,6 +412,7 @@ function ShareDetail({ onUpdated }: { onUpdated: () => void }) {
 
   const save = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (ownerOperation.current) return;
     setSaveError("");
     const update: ShareUpdate = {};
     if (title !== share.title) update.title = title;
@@ -397,6 +436,7 @@ function ShareDetail({ onUpdated }: { onUpdated: () => void }) {
     if (Object.keys(update).length === 0) {
       return;
     }
+    ownerOperation.current = true;
     setSaving(true);
     try {
       const updated = await updateShare(id, update);
@@ -410,6 +450,7 @@ function ShareDetail({ onUpdated }: { onUpdated: () => void }) {
     } catch {
       setSaveError("The share could not be updated or restored.");
     } finally {
+      ownerOperation.current = false;
       setSaving(false);
     }
   };
@@ -418,8 +459,8 @@ function ShareDetail({ onUpdated }: { onUpdated: () => void }) {
     ? new URL(share.publicPath, window.location.origin).href
     : "";
   const copyLink = async () => {
-    if (linkOperation.current) return;
-    linkOperation.current = true;
+    if (ownerOperation.current) return;
+    ownerOperation.current = true;
     setCopying(true);
     setLinkFeedback(undefined);
     try {
@@ -431,12 +472,12 @@ function ShareDetail({ onUpdated }: { onUpdated: () => void }) {
         message: "The link could not be copied. Select it and copy manually.",
       });
     } finally {
-      linkOperation.current = false;
+      ownerOperation.current = false;
       setCopying(false);
     }
   };
   const rotateLink = async () => {
-    if (linkOperation.current) return;
+    if (ownerOperation.current) return;
     if (
       !window.confirm(
         "Rotate this link? The previous link will stop working immediately.",
@@ -444,7 +485,7 @@ function ShareDetail({ onUpdated }: { onUpdated: () => void }) {
     ) {
       return;
     }
-    linkOperation.current = true;
+    ownerOperation.current = true;
     setLinkFeedback(undefined);
     setRotating(true);
     try {
@@ -483,13 +524,85 @@ function ShareDetail({ onUpdated }: { onUpdated: () => void }) {
         message: "The link could not be rotated.",
       });
     } finally {
-      linkOperation.current = false;
+      ownerOperation.current = false;
       setRotating(false);
     }
   };
 
+  const changeAccess = async (status: "active" | "revoked") => {
+    if (ownerOperation.current) return;
+    if (
+      status === "revoked" &&
+      !window.confirm(
+        "Revoke access? The public link will stop working immediately.",
+      )
+    ) {
+      return;
+    }
+    ownerOperation.current = true;
+    setChangingAccess(true);
+    setAccessFeedback(undefined);
+    try {
+      const access = await setShareAccess(id, status);
+      setShare((current) =>
+        current
+          ? {
+              ...current,
+              status: access.status,
+              publicToken: access.publicToken || undefined,
+              publicPath: access.publicPath || undefined,
+            }
+          : current,
+      );
+      setLinkUncertain(false);
+      setAccessFeedback({
+        kind: "status",
+        message:
+          status === "revoked"
+            ? "Access revoked. The public link is now private."
+            : "Share reactivated with the same public link.",
+      });
+      onUpdated();
+    } catch {
+      try {
+        const current = await getShare(id);
+        setShare(current);
+        setLinkUncertain(false);
+        if (current.status === status) {
+          setAccessFeedback({
+            kind: "status",
+            message:
+              status === "revoked"
+                ? "Access revoked. The public link is now private."
+                : "Share reactivated with the same public link.",
+          });
+          onUpdated();
+          return;
+        }
+      } catch {
+        setLinkUncertain(true);
+        setAccessFeedback({
+          kind: "error",
+          message:
+            "The current access state could not be confirmed. Reload before sharing this link.",
+        });
+        return;
+      }
+      setAccessFeedback({
+        kind: "error",
+        message: "Share access could not be changed.",
+      });
+    } finally {
+      ownerOperation.current = false;
+      setChangingAccess(false);
+    }
+  };
+
   const displayStatus =
-    linkExpired && share.status === "active" ? "expired" : share.status;
+    linkExpired && (share.status === "active" || share.status === "revoked")
+      ? "expired"
+      : share.status;
+  const busy = saving || copying || rotating || changingAccess;
 
   return (
     <section className="share-detail">
@@ -511,6 +624,12 @@ function ShareDetail({ onUpdated }: { onUpdated: () => void }) {
           restore the same public link during its grace period.
         </p>
       )}
+      {displayStatus === "revoked" && (
+        <p className="share-detail-notice">
+          This share is private. Reactivate it before expiration to restore the
+          same public link.
+        </p>
+      )}
       {share.publicPath && displayStatus === "active" && (
         <div className="share-link-panel">
           {!linkUncertain && (
@@ -520,21 +639,13 @@ function ShareDetail({ onUpdated }: { onUpdated: () => void }) {
                 <input aria-label="Public link" readOnly value={publicURL} />
               </label>
               <div className="share-link-actions">
-                <button
-                  type="button"
-                  disabled={copying || rotating}
-                  onClick={copyLink}
-                >
+                <button type="button" disabled={busy} onClick={copyLink}>
                   {copying ? "Copying..." : "Copy link"}
                 </button>
                 <a className="open-public-share" href={share.publicPath}>
                   Open public share
                 </a>
-                <button
-                  type="button"
-                  disabled={saving || copying || rotating}
-                  onClick={rotateLink}
-                >
+                <button type="button" disabled={busy} onClick={rotateLink}>
                   {rotating ? "Rotating..." : "Rotate link"}
                 </button>
               </div>
@@ -543,6 +654,30 @@ function ShareDetail({ onUpdated }: { onUpdated: () => void }) {
           {linkFeedback && (
             <p role={linkFeedback.kind === "error" ? "alert" : "status"}>
               {linkFeedback.message}
+            </p>
+          )}
+        </div>
+      )}
+      {(displayStatus === "active" || displayStatus === "revoked") && (
+        <div className="share-access-actions">
+          {!linkUncertain && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() =>
+                changeAccess(displayStatus === "active" ? "revoked" : "active")
+              }
+            >
+              {changingAccess
+                ? "Updating access..."
+                : displayStatus === "active"
+                  ? "Revoke access"
+                  : "Reactivate share"}
+            </button>
+          )}
+          {accessFeedback && (
+            <p role={accessFeedback.kind === "error" ? "alert" : "status"}>
+              {accessFeedback.message}
             </p>
           )}
         </div>
@@ -584,7 +719,7 @@ function ShareDetail({ onUpdated }: { onUpdated: () => void }) {
           No expiration
         </label>
         {saveError && <p role="alert">{saveError}</p>}
-        <button type="submit" disabled={saving || rotating}>
+        <button type="submit" disabled={busy}>
           {saving ? "Saving..." : "Save changes"}
         </button>
       </form>

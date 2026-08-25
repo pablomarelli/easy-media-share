@@ -17,6 +17,7 @@ import (
 const (
 	StatusPending = "pending"
 	StatusActive  = "active"
+	StatusRevoked = "revoked"
 	StatusExpired = "expired"
 )
 
@@ -79,6 +80,12 @@ type OwnerShareSummary struct {
 }
 
 type OwnerPublicLink struct {
+	PublicToken string `json:"publicToken"`
+	PublicPath  string `json:"publicPath"`
+}
+
+type OwnerAccess struct {
+	Status      string `json:"status"`
 	PublicToken string `json:"publicToken"`
 	PublicPath  string `json:"publicPath"`
 }
@@ -386,7 +393,7 @@ func (service *Service) GetOwner(ctx context.Context, ownerID int64, shareID str
 	err := service.db.QueryRowContext(ctx, `
 		SELECT shares.id,
 		       CASE
-		         WHEN shares.status = ? AND shares.expires_at IS NOT NULL AND shares.expires_at <= ? THEN ?
+		         WHEN shares.status IN (?, ?) AND shares.expires_at IS NOT NULL AND shares.expires_at <= ? THEN ?
 		         ELSE shares.status
 		       END,
 		       shares.title, shares.message, shares.expires_at,
@@ -395,7 +402,7 @@ func (service *Service) GetOwner(ctx context.Context, ownerID int64, shareID str
 		LEFT JOIN share_expected_files expected ON expected.share_id = shares.id
 		WHERE shares.id = ? AND shares.owner_id = ? AND shares.deleted_at IS NULL
 		GROUP BY shares.id
-	`, StatusActive, now, StatusExpired, shareID, ownerID).Scan(
+	`, StatusActive, StatusRevoked, now, StatusExpired, shareID, ownerID).Scan(
 		&share.ID, &share.Status, &share.Title, &share.Message, &expiresAt,
 		&token, &expectedFiles, &share.CompletedFiles,
 	)
@@ -461,14 +468,14 @@ func (service *Service) GetOwner(ctx context.Context, ownerID int64, shareID str
 }
 
 func (service *Service) ListOwner(ctx context.Context, ownerID int64, status string) ([]OwnerShareSummary, error) {
-	if status != "" && status != StatusPending && status != StatusActive && status != StatusExpired {
+	if status != "" && status != StatusPending && status != StatusActive && status != StatusRevoked && status != StatusExpired {
 		return nil, ErrInvalid
 	}
 	now := service.now().Unix()
 	rows, err := service.db.QueryContext(ctx, `
 		SELECT shares.id,
 		       CASE
-		         WHEN shares.status = ? AND shares.expires_at IS NOT NULL AND shares.expires_at <= ? THEN ?
+		         WHEN shares.status IN (?, ?) AND shares.expires_at IS NOT NULL AND shares.expires_at <= ? THEN ?
 		         ELSE shares.status
 		       END AS effective_status,
 		       shares.title, shares.expires_at, shares.created_at, shares.public_token,
@@ -484,12 +491,12 @@ func (service *Service) ListOwner(ctx context.Context, ownerID int64, status str
 		LEFT JOIN share_expected_files expected ON expected.share_id = shares.id
 		WHERE shares.owner_id = ? AND shares.deleted_at IS NULL
 		  AND (? = '' OR CASE
-		         WHEN shares.status = ? AND shares.expires_at IS NOT NULL AND shares.expires_at <= ? THEN ?
+		         WHEN shares.status IN (?, ?) AND shares.expires_at IS NOT NULL AND shares.expires_at <= ? THEN ?
 		         ELSE shares.status
 		       END = ?)
 		GROUP BY shares.id
 		ORDER BY shares.created_at DESC, shares.rowid DESC
-	`, StatusActive, now, StatusExpired, ownerID, status, StatusActive, now, StatusExpired, status)
+	`, StatusActive, StatusRevoked, now, StatusExpired, ownerID, status, StatusActive, StatusRevoked, now, StatusExpired, status)
 	if err != nil {
 		return nil, fmt.Errorf("list owner shares: %w", err)
 	}
@@ -546,10 +553,11 @@ func (service *Service) UpdateOwner(ctx context.Context, ownerID int64, shareID 
 	if err != nil {
 		return OwnerShare{}, fmt.Errorf("load share for update: %w", err)
 	}
-	if status != StatusPending && status != StatusActive {
+	if status != StatusPending && status != StatusActive && status != StatusRevoked {
 		return OwnerShare{}, ErrConflict
 	}
-	if status == StatusActive && expiresAt.Valid && expiresAt.Int64 <= now-24*60*60 {
+	wasExpired := (status == StatusActive || status == StatusRevoked) && expiresAt.Valid && expiresAt.Int64 <= now
+	if wasExpired && expiresAt.Int64 <= now-24*60*60 {
 		return OwnerShare{}, ErrConflict
 	}
 	if update.Title != nil {
@@ -570,6 +578,9 @@ func (service *Service) UpdateOwner(ctx context.Context, ownerID int64, shareID 
 		} else {
 			expiresAt = sql.NullInt64{Int64: *update.ExpiresAt.Value, Valid: true}
 		}
+		if status == StatusRevoked && wasExpired {
+			status = StatusActive
+		}
 	}
 	var expiration any
 	if expiresAt.Valid {
@@ -577,9 +588,9 @@ func (service *Service) UpdateOwner(ctx context.Context, ownerID int64, shareID 
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE shares
-		SET title = ?, message = ?, expires_at = ?, updated_at = ?
+		SET status = ?, title = ?, message = ?, expires_at = ?, updated_at = ?
 		WHERE id = ? AND owner_id = ? AND deleted_at IS NULL
-	`, title, message, expiration, now, shareID, ownerID); err != nil {
+	`, status, title, message, expiration, now, shareID, ownerID); err != nil {
 		return OwnerShare{}, fmt.Errorf("update share: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -625,6 +636,51 @@ func (service *Service) RotateOwnerToken(ctx context.Context, ownerID int64, sha
 		return OwnerPublicLink{}, fmt.Errorf("commit public token rotation: %w", err)
 	}
 	return OwnerPublicLink{PublicToken: token, PublicPath: "/s/" + token}, nil
+}
+
+func (service *Service) SetOwnerAccess(ctx context.Context, ownerID int64, shareID, desiredStatus string) (OwnerAccess, error) {
+	if desiredStatus != StatusActive && desiredStatus != StatusRevoked {
+		return OwnerAccess{}, ErrInvalid
+	}
+	now := service.now().Unix()
+	tx, err := service.db.BeginTx(ctx, nil)
+	if err != nil {
+		return OwnerAccess{}, fmt.Errorf("begin share access update: %w", err)
+	}
+	defer tx.Rollback()
+	var status, token string
+	var expiresAt sql.NullInt64
+	err = tx.QueryRowContext(ctx, `
+		SELECT status, public_token, expires_at
+		FROM shares
+		WHERE id = ? AND owner_id = ? AND deleted_at IS NULL
+	`, shareID, ownerID).Scan(&status, &token, &expiresAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return OwnerAccess{}, ErrNotFound
+	}
+	if err != nil {
+		return OwnerAccess{}, fmt.Errorf("load share access: %w", err)
+	}
+	if (status != StatusActive && status != StatusRevoked) || (expiresAt.Valid && expiresAt.Int64 <= now) {
+		return OwnerAccess{}, ErrConflict
+	}
+	if status != desiredStatus {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE shares SET status = ?, updated_at = ?
+			WHERE id = ? AND owner_id = ? AND deleted_at IS NULL
+		`, desiredStatus, now, shareID, ownerID); err != nil {
+			return OwnerAccess{}, fmt.Errorf("update share access: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return OwnerAccess{}, fmt.Errorf("commit share access update: %w", err)
+	}
+	access := OwnerAccess{Status: desiredStatus}
+	if desiredStatus == StatusActive {
+		access.PublicToken = token
+		access.PublicPath = "/s/" + token
+	}
+	return access, nil
 }
 
 func (service *Service) GetPublic(ctx context.Context, token string) (PublicShare, error) {
