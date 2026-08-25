@@ -1,4 +1,5 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { StrictMode } from "react";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
@@ -15,9 +16,11 @@ describe("App", () => {
     mockAPI();
 
     render(
-      <MemoryRouter>
-        <App />
-      </MemoryRouter>,
+      <StrictMode>
+        <MemoryRouter>
+          <App />
+        </MemoryRouter>
+      </StrictMode>,
     );
 
     expect(
@@ -58,6 +61,28 @@ describe("App", () => {
         name: "Reliable uploads, even when the connection is not.",
       }),
     ).toBeInTheDocument();
+  });
+
+  it("keeps the upload workspace mounted across owner routes", async () => {
+    mockAPI();
+    render(
+      <MemoryRouter>
+        <App />
+      </MemoryRouter>,
+    );
+
+    const uploadArea = await screen.findByLabelText("Upload files");
+    fireEvent.click(screen.getByRole("link", { name: "About" }));
+    expect(uploadArea).not.toBeVisible();
+    expect(
+      screen.getByRole("heading", {
+        name: "Reliable uploads, even when the connection is not.",
+      }),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("link", { name: "Dashboard" }));
+    expect(screen.getByLabelText("Upload files")).toBe(uploadArea);
+    expect(uploadArea).toBeVisible();
   });
 
   it("keeps uploads available when the share list fails", async () => {
@@ -536,6 +561,70 @@ describe("App", () => {
     expect(
       screen.queryByRole("button", { name: "Permanently delete share" }),
     ).not.toBeInTheDocument();
+    expect(fetch).toHaveBeenCalledWith("/api/shares/share-1", {
+      method: "DELETE",
+      headers: { Accept: "application/json" },
+    });
+  });
+
+  it("cancels a pending upload batch with destructive wording", async () => {
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    const fetch = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation((input, init) => {
+        const url = String(input);
+        if (url.endsWith("/api/shares/share-1") && init?.method === "DELETE") {
+          return Promise.resolve(
+            Response.json(
+              { id: "share-1", status: "cleanup_pending" },
+              { status: 202 },
+            ),
+          );
+        }
+        if (url.endsWith("/api/shares/share-1")) {
+          return Promise.resolve(
+            Response.json({
+              ...ownerShare(""),
+              status: "pending",
+              publicToken: undefined,
+              publicPath: undefined,
+            }),
+          );
+        }
+        if (url.endsWith("/api/shares")) {
+          return Promise.resolve(Response.json([]));
+        }
+        if (url.endsWith("/api/uploads/config")) {
+          return Promise.resolve(
+            Response.json({
+              maxFileSize: 10,
+              maxDropSize: 20,
+              maxFilesPerDrop: 2,
+              chunkSize: 5,
+            }),
+          );
+        }
+        return Promise.resolve(userResponse());
+      });
+
+    render(
+      <MemoryRouter initialEntries={["/shares/share-1"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Cancel upload batch" }),
+    );
+    expect(window.confirm).toHaveBeenCalledWith(
+      "Cancel this upload batch? Uploaded portions and completed files will be permanently removed.",
+    );
+    expect(await screen.findByText("cleanup_pending")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Cancellation queued. Uploaded portions and completed files are being removed.",
+      ),
+    ).toBeInTheDocument();
     expect(fetch).toHaveBeenCalledWith("/api/shares/share-1", {
       method: "DELETE",
       headers: { Accept: "application/json" },

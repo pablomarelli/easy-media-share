@@ -33,6 +33,9 @@ import {
   updateShare,
 } from "./api";
 import {
+  cancelShareUpload,
+  destroyShareUppy,
+  installBatchCancellationHandlers,
   prepareShareUpload,
   publishedShareFor,
   type ShareUploadMeta,
@@ -49,6 +52,7 @@ export function App() {
 }
 
 function OwnerApp() {
+  const location = useLocation();
   const [serverStatus, setServerStatus] = useState<ServerStatus>("checking");
   const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null);
   const [uploadConfig, setUploadConfig] = useState<UploadConfig | null>(null);
@@ -57,6 +61,10 @@ function OwnerApp() {
   );
   const [ownerSharesError, setOwnerSharesError] = useState(false);
   const [ownerSharesVersion, setOwnerSharesVersion] = useState(0);
+  const [uppy, setUppy] = useState<Uppy<
+    ShareUploadMeta,
+    Record<string, never>
+  > | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -104,6 +112,27 @@ function OwnerApp() {
     return () => window.clearInterval(timer);
   }, [ownerShares]);
 
+  useEffect(() => {
+    if (!uploadConfig) return;
+    const instance = new Uppy<ShareUploadMeta, Record<string, never>>({
+      autoProceed: false,
+      allowMultipleUploadBatches: false,
+      restrictions: {
+        maxFileSize: uploadConfig.maxFileSize,
+        maxTotalFileSize: uploadConfig.maxDropSize,
+        maxNumberOfFiles: uploadConfig.maxFilesPerDrop,
+      },
+    }).use(Tus, {
+      endpoint: "/api/uploads/",
+      chunkSize: uploadConfig.chunkSize,
+      retryDelays: [0, 1000, 3000, 5000, 10000],
+    });
+    setUppy(instance);
+    return () => {
+      destroyShareUppy(instance);
+    };
+  }, [uploadConfig]);
+
   return (
     <div className="app-shell">
       <header className="topbar">
@@ -134,21 +163,20 @@ function OwnerApp() {
       </header>
 
       <main>
-        <Routes>
-          <Route
-            index
-            element={
-              <Home
-                currentUser={currentUser}
-                uploadConfig={uploadConfig}
-                ownerShares={ownerShares}
-                ownerSharesError={ownerSharesError}
-                onSharePublished={() =>
-                  setOwnerSharesVersion((version) => version + 1)
-                }
-              />
+        <div hidden={location.pathname !== "/"}>
+          <Home
+            currentUser={currentUser}
+            uploadConfig={uploadConfig}
+            uppy={uppy}
+            ownerShares={ownerShares}
+            ownerSharesError={ownerSharesError}
+            onSharePublished={() =>
+              setOwnerSharesVersion((version) => version + 1)
             }
           />
+        </div>
+        <Routes>
+          <Route index element={null} />
           <Route path="about" element={<About />} />
           <Route
             path="shares/:id"
@@ -184,12 +212,14 @@ function UserBadge({ user }: { user: CurrentUser }) {
 function Home({
   currentUser,
   uploadConfig,
+  uppy,
   ownerShares,
   ownerSharesError,
   onSharePublished,
 }: {
   currentUser: CurrentUser | null;
   uploadConfig: UploadConfig | null;
+  uppy: Uppy<ShareUploadMeta, Record<string, never>> | null;
   ownerShares: OwnerShareSummary[] | null;
   ownerSharesError: boolean;
   onSharePublished: () => void;
@@ -207,8 +237,12 @@ function Home({
         from your homelab.
       </p>
 
-      {uploadConfig ? (
-        <UploadArea config={uploadConfig} onSharePublished={onSharePublished} />
+      {uploadConfig && uppy ? (
+        <UploadArea
+          config={uploadConfig}
+          uppy={uppy}
+          onSharePublished={onSharePublished}
+        />
       ) : (
         <div className="upload-loading" role="status">
           Preparing secure uploads...
@@ -375,6 +409,9 @@ function ShareDetail({ onUpdated }: { onUpdated: () => void }) {
   const [changingAccess, setChangingAccess] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [deleteFeedback, setDeleteFeedback] = useState("");
+  const [cleanupAction, setCleanupAction] = useState<"delete" | "cancel">(
+    "delete",
+  );
   const [accessFeedback, setAccessFeedback] = useState<
     { kind: "status" | "error"; message: string } | undefined
   >();
@@ -624,11 +661,12 @@ function ShareDetail({ onUpdated }: { onUpdated: () => void }) {
 
   const removeShare = async () => {
     if (ownerOperation.current) return;
-    if (
-      !window.confirm(
-        "Permanently delete this share? Its public link will stop working immediately and its files cannot be recovered.",
-      )
-    ) {
+    const pending = share.status === "pending";
+    setCleanupAction(pending ? "cancel" : "delete");
+    const confirmation = pending
+      ? "Cancel this upload batch? Uploaded portions and completed files will be permanently removed."
+      : "Permanently delete this share? Its public link will stop working immediately and its files cannot be recovered.";
+    if (!window.confirm(confirmation)) {
       return;
     }
     ownerOperation.current = true;
@@ -655,7 +693,11 @@ function ShareDetail({ onUpdated }: { onUpdated: () => void }) {
           onUpdated();
           return;
         }
-        setDeleteFeedback("The share could not be deleted.");
+        setDeleteFeedback(
+          pending
+            ? "The upload batch could not be canceled."
+            : "The share could not be deleted.",
+        );
       } catch (error: unknown) {
         if (error instanceof APIError && error.status === 404) {
           onUpdated();
@@ -663,7 +705,9 @@ function ShareDetail({ onUpdated }: { onUpdated: () => void }) {
           return;
         }
         setDeleteFeedback(
-          "The deletion state could not be confirmed. Return to the dashboard and reload before trying again.",
+          pending
+            ? "The cancellation state could not be confirmed. Return to the dashboard and reload before trying again."
+            : "The deletion state could not be confirmed. Return to the dashboard and reload before trying again.",
         );
       }
     } finally {
@@ -706,8 +750,9 @@ function ShareDetail({ onUpdated }: { onUpdated: () => void }) {
       )}
       {displayStatus === "cleanup_pending" && (
         <p className="share-detail-notice">
-          Deletion queued. The public link is private while files and metadata
-          are removed.
+          {cleanupAction === "cancel"
+            ? "Cancellation queued. Uploaded portions and completed files are being removed."
+            : "Deletion queued. The public link is private while files and metadata are removed."}
         </p>
       )}
       {share.publicPath && displayStatus === "active" && (
@@ -766,7 +811,13 @@ function ShareDetail({ onUpdated }: { onUpdated: () => void }) {
         <>
           <div className="share-delete-actions">
             <button type="button" disabled={busy} onClick={removeShare}>
-              {deleting ? "Deleting..." : "Permanently delete share"}
+              {deleting
+                ? share.status === "pending"
+                  ? "Canceling..."
+                  : "Deleting..."
+                : share.status === "pending"
+                  ? "Cancel upload batch"
+                  : "Permanently delete share"}
             </button>
             {deleteFeedback && <p role="alert">{deleteFeedback}</p>}
           </div>
@@ -837,67 +888,219 @@ function toDateTimeLocal(expiresAt: number | null) {
 
 function UploadArea({
   config,
+  uppy,
   onSharePublished,
 }: {
   config: UploadConfig;
+  uppy: Uppy<ShareUploadMeta, Record<string, never>>;
   onSharePublished: () => void;
 }) {
   const [published, setPublished] = useState<OwnerShare | null>(null);
   const [publishError, setPublishError] = useState(false);
+  const [batchStarted, setBatchStarted] = useState(false);
+  const [pendingShareID, setPendingShareID] = useState<string | null>(null);
+  const [canceling, setCanceling] = useState(false);
+  const [cancelError, setCancelError] = useState(false);
+  const [cancelQueued, setCancelQueued] = useState(false);
   const notifySharePublished = useEffectEvent(onSharePublished);
   const activeShareID = useRef<string | null>(null);
-  const [uppy] = useState(() =>
-    new Uppy<ShareUploadMeta, Record<string, never>>({
-      autoProceed: false,
-      restrictions: {
-        maxFileSize: config.maxFileSize,
-        maxTotalFileSize: config.maxDropSize,
-        maxNumberOfFiles: config.maxFilesPerDrop,
-      },
-    }).use(Tus, {
-      endpoint: "/api/uploads/",
-      chunkSize: config.chunkSize,
-      retryDelays: [0, 1000, 3000, 5000, 10000],
-    }),
-  );
-
+  const preparing = useRef(false);
+  const cancellationRequested = useRef(false);
+  const cancellationInFlight = useRef<Promise<void> | null>(null);
+  const retryCancellation = useRef<() => void>(() => undefined);
   useEffect(() => {
+    const cancelCurrentShare = () => {
+      const shareID = activeShareID.current;
+      if (!shareID) return Promise.resolve();
+      if (cancellationInFlight.current) return cancellationInFlight.current;
+      setCanceling(true);
+      setCancelError(false);
+      setCancelQueued(false);
+      const cancellation = cancelShareUpload(shareID)
+        .then(() => {
+          if (activeShareID.current === shareID) {
+            activeShareID.current = null;
+            setPendingShareID(null);
+            setBatchStarted(false);
+          }
+          setPublished(null);
+          setCancelQueued(true);
+          notifySharePublished();
+        })
+        .catch(() => setCancelError(true))
+        .finally(() => {
+          if (cancellationInFlight.current === cancellation) {
+            cancellationInFlight.current = null;
+          }
+          setCanceling(false);
+        });
+      cancellationInFlight.current = cancellation;
+      return cancellation;
+    };
     const prepare = async (fileIDs: string[]) => {
       setPublished(null);
       setPublishError(false);
-      activeShareID.current = await prepareShareUpload(uppy, fileIDs);
+      setCancelError(false);
+      setCancelQueued(false);
+      setBatchStarted(true);
+      preparing.current = true;
+      cancellationRequested.current = false;
+      let cancellationAttempted = false;
+      try {
+        await prepareShareUpload(uppy, fileIDs, undefined, (shareID) => {
+          activeShareID.current = shareID;
+          setPendingShareID(shareID);
+        });
+        if (cancellationRequested.current) {
+          cancellationAttempted = true;
+          await cancelCurrentShare();
+          throw new Error("upload batch canceled");
+        }
+      } catch (error) {
+        if (
+          cancellationRequested.current &&
+          activeShareID.current &&
+          !cancellationAttempted
+        ) {
+          await cancelCurrentShare();
+        }
+        if (!activeShareID.current) {
+          setBatchStarted(false);
+        }
+        throw error;
+      } finally {
+        preparing.current = false;
+      }
     };
     const onComplete = (result: {
       successful?: readonly unknown[];
       failed?: readonly unknown[];
     }) => {
-      void publishedShareFor(result, activeShareID.current)
+      const shareID = activeShareID.current;
+      if (!shareID || cancellationRequested.current) return;
+      void publishedShareFor(result, shareID)
         .then((share) => {
+          if (
+            activeShareID.current !== shareID ||
+            cancellationRequested.current
+          ) {
+            return;
+          }
           setPublished(share);
           if (share) {
+            activeShareID.current = null;
+            setPendingShareID(null);
+            setBatchStarted(false);
+            uppy.clear();
             notifySharePublished();
           }
         })
-        .catch(() => setPublishError(true));
+        .catch(() => {
+          if (
+            activeShareID.current === shareID &&
+            !cancellationRequested.current
+          ) {
+            setPublishError(true);
+          }
+        });
     };
+    const requestCancellation = () => {
+      cancellationRequested.current = true;
+      if (preparing.current) {
+        return;
+      }
+      void cancelCurrentShare();
+    };
+    retryCancellation.current = requestCancellation;
+    const detachCancellationHandlers = installBatchCancellationHandlers(
+      uppy,
+      () =>
+        !cancellationRequested.current &&
+        Boolean(activeShareID.current || preparing.current),
+      requestCancellation,
+    );
     uppy.addPreProcessor(prepare);
     uppy.on("complete", onComplete);
     return () => {
       uppy.removePreProcessor(prepare);
       uppy.off("complete", onComplete);
-      uppy.destroy();
+      detachCancellationHandlers();
+      retryCancellation.current = () => undefined;
     };
   }, [uppy]);
 
+  const confirmCancellation = () => {
+    if (
+      window.confirm(
+        "Cancel this upload batch? Uploaded portions and completed files will be permanently removed.",
+      )
+    ) {
+      uppy.cancelAll();
+    }
+  };
+
   return (
-    <section className="upload-area" aria-label="Upload files">
-      <Dashboard
-        uppy={uppy}
-        height={360}
-        proudlyDisplayPoweredByUppy={false}
-        hideProgressDetails={false}
-        note={`Up to ${config.maxFilesPerDrop} files per drop. Transfers can be paused and resumed.`}
-      />
+    <section
+      className="upload-area"
+      aria-label="Upload files"
+      onClickCapture={(event) => {
+        if (
+          !batchStarted ||
+          !(event.target instanceof Element) ||
+          !event.target.closest(".uppy-Dashboard-Item-action--remove")
+        ) {
+          return;
+        }
+        event.preventDefault();
+        event.stopPropagation();
+        event.nativeEvent.stopImmediatePropagation();
+        confirmCancellation();
+      }}
+    >
+      {canceling || cancelError ? (
+        <div className="upload-loading" role="status">
+          {canceling
+            ? "Canceling this upload batch..."
+            : "Resolve the previous batch cancellation before starting another upload."}
+        </div>
+      ) : (
+        <Dashboard
+          uppy={uppy}
+          height={360}
+          proudlyDisplayPoweredByUppy={false}
+          hideProgressDetails={false}
+          hideCancelButton={true}
+          note={`Up to ${config.maxFilesPerDrop} files per drop. Transfers can be paused and resumed; removing a file after upload starts cancels the batch.`}
+        />
+      )}
+      {pendingShareID && (
+        <div className="upload-cancel-actions">
+          <button
+            type="button"
+            disabled={canceling}
+            onClick={confirmCancellation}
+          >
+            {canceling ? "Canceling..." : "Cancel upload batch"}
+          </button>
+          {cancelError && (
+            <>
+              <p role="alert">Cancellation could not be confirmed.</p>
+              <button
+                type="button"
+                disabled={canceling}
+                onClick={() => retryCancellation.current()}
+              >
+                Retry cancellation
+              </button>
+            </>
+          )}
+        </div>
+      )}
+      {cancelQueued && (
+        <p className="upload-cancel-status" role="status">
+          Batch cancellation queued. Uploaded data is being removed.
+        </p>
+      )}
       {published?.publicPath && (
         <p className="upload-complete" role="status">
           Share ready: <a href={published.publicPath}>{published.publicPath}</a>

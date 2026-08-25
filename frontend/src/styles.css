@@ -243,6 +243,40 @@ h1 {
   font-weight: 700;
 }
 
+.upload-cancel-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 1rem;
+  margin-top: 1rem;
+}
+
+.upload-cancel-actions button {
+  padding: 0.65rem 0.85rem;
+  color: #9a332b;
+  background: transparent;
+  border: 1px solid currentcolor;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.upload-cancel-actions button:disabled {
+  cursor: wait;
+  opacity: 0.55;
+}
+
+.upload-cancel-actions p,
+.upload-cancel-status {
+  margin: 0;
+}
+
+.upload-cancel-status {
+  margin-top: 1rem;
+  color: #8a5b18;
+  font-weight: 700;
+}
+
 .public-topbar {
   grid-template-columns: 1fr;
 }
