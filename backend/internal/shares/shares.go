@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -59,7 +61,7 @@ type OwnerShare struct {
 	Title          string         `json:"title"`
 	Message        string         `json:"message"`
 	ExpiresAt      *int64         `json:"expiresAt"`
-	ExpectedFiles  []ExpectedFile `json:"files,omitempty"`
+	ExpectedFiles  []ExpectedFile `json:"files"`
 	CompletedFiles int            `json:"completedFiles"`
 	PublicToken    string         `json:"publicToken,omitempty"`
 	PublicPath     string         `json:"publicPath,omitempty"`
@@ -74,6 +76,17 @@ type OwnerShareSummary struct {
 	ExpectedFiles  int    `json:"expectedFiles"`
 	CompletedFiles int    `json:"completedFiles"`
 	PublicPath     string `json:"publicPath,omitempty"`
+}
+
+type ExpirationUpdate struct {
+	Set   bool
+	Value *int64
+}
+
+type ShareUpdate struct {
+	Title     *string
+	Message   *string
+	ExpiresAt ExpirationUpdate
 }
 
 type PublicFile struct {
@@ -104,8 +117,20 @@ type Service struct {
 	now    func() time.Time
 }
 
-func New(db *sql.DB, limits Limits) *Service {
-	return &Service{db: db, limits: limits, now: time.Now}
+type Option func(*Service)
+
+func WithClock(now func() time.Time) Option {
+	return func(service *Service) {
+		service.now = now
+	}
+}
+
+func New(db *sql.DB, limits Limits, options ...Option) *Service {
+	service := &Service{db: db, limits: limits, now: time.Now}
+	for _, option := range options {
+		option(service)
+	}
+	return service
 }
 
 func (service *Service) Create(ctx context.Context, ownerID int64, files []FileInput) (OwnerShare, error) {
@@ -352,10 +377,11 @@ func (service *Service) GetOwner(ctx context.Context, ownerID int64, shareID str
 	var token string
 	var expiresAt sql.NullInt64
 	var expectedFiles int
+	now := service.now().Unix()
 	err := service.db.QueryRowContext(ctx, `
 		SELECT shares.id,
 		       CASE
-		         WHEN shares.status = ? AND shares.expires_at IS NOT NULL AND shares.expires_at <= unixepoch() THEN ?
+		         WHEN shares.status = ? AND shares.expires_at IS NOT NULL AND shares.expires_at <= ? THEN ?
 		         ELSE shares.status
 		       END,
 		       shares.title, shares.message, shares.expires_at,
@@ -364,7 +390,7 @@ func (service *Service) GetOwner(ctx context.Context, ownerID int64, shareID str
 		LEFT JOIN share_expected_files expected ON expected.share_id = shares.id
 		WHERE shares.id = ? AND shares.owner_id = ? AND shares.deleted_at IS NULL
 		GROUP BY shares.id
-	`, StatusActive, StatusExpired, shareID, ownerID).Scan(
+	`, StatusActive, now, StatusExpired, shareID, ownerID).Scan(
 		&share.ID, &share.Status, &share.Title, &share.Message, &expiresAt,
 		&token, &expectedFiles, &share.CompletedFiles,
 	)
@@ -381,6 +407,7 @@ func (service *Service) GetOwner(ctx context.Context, ownerID int64, shareID str
 	if expiresAt.Valid {
 		share.ExpiresAt = &expiresAt.Int64
 	}
+	share.ExpectedFiles = make([]ExpectedFile, 0, expectedFiles)
 
 	rows, err := service.db.QueryContext(ctx, `
 		SELECT id, position, original_name, content_type, size_bytes
@@ -389,39 +416,75 @@ func (service *Service) GetOwner(ctx context.Context, ownerID int64, shareID str
 	if err != nil {
 		return OwnerShare{}, fmt.Errorf("list expected files: %w", err)
 	}
-	defer rows.Close()
 	for rows.Next() {
 		var file ExpectedFile
 		if err := rows.Scan(&file.ID, &file.Position, &file.Name, &file.ContentType, &file.SizeBytes); err != nil {
+			rows.Close()
 			return OwnerShare{}, fmt.Errorf("scan expected file: %w", err)
 		}
 		share.ExpectedFiles = append(share.ExpectedFiles, file)
 	}
-	return share, rows.Err()
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return OwnerShare{}, fmt.Errorf("list expected files: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return OwnerShare{}, fmt.Errorf("close expected files: %w", err)
+	}
+	if len(share.ExpectedFiles) == 0 {
+		fileRows, err := service.db.QueryContext(ctx, `
+			SELECT id, original_name, content_type, size_bytes
+			FROM files WHERE share_id = ? ORDER BY created_at, id
+		`, shareID)
+		if err != nil {
+			return OwnerShare{}, fmt.Errorf("list existing share files: %w", err)
+		}
+		defer fileRows.Close()
+		for fileRows.Next() {
+			file := ExpectedFile{Position: len(share.ExpectedFiles)}
+			if err := fileRows.Scan(&file.ID, &file.Name, &file.ContentType, &file.SizeBytes); err != nil {
+				return OwnerShare{}, fmt.Errorf("scan existing share file: %w", err)
+			}
+			share.ExpectedFiles = append(share.ExpectedFiles, file)
+		}
+		if err := fileRows.Err(); err != nil {
+			return OwnerShare{}, fmt.Errorf("list existing share files: %w", err)
+		}
+		share.CompletedFiles = len(share.ExpectedFiles)
+	}
+	return share, nil
 }
 
 func (service *Service) ListOwner(ctx context.Context, ownerID int64, status string) ([]OwnerShareSummary, error) {
 	if status != "" && status != StatusPending && status != StatusActive && status != StatusExpired {
 		return nil, ErrInvalid
 	}
+	now := service.now().Unix()
 	rows, err := service.db.QueryContext(ctx, `
 		SELECT shares.id,
 		       CASE
-		         WHEN shares.status = ? AND shares.expires_at IS NOT NULL AND shares.expires_at <= unixepoch() THEN ?
+		         WHEN shares.status = ? AND shares.expires_at IS NOT NULL AND shares.expires_at <= ? THEN ?
 		         ELSE shares.status
 		       END AS effective_status,
 		       shares.title, shares.expires_at, shares.created_at, shares.public_token,
-		       COUNT(expected.id), COUNT(expected.completed_file_id)
+		       CASE WHEN COUNT(expected.id) = 0
+		         THEN (SELECT COUNT(*) FROM files WHERE files.share_id = shares.id)
+		         ELSE COUNT(expected.id)
+		       END,
+		       CASE WHEN COUNT(expected.id) = 0
+		         THEN (SELECT COUNT(*) FROM files WHERE files.share_id = shares.id)
+		         ELSE COUNT(expected.completed_file_id)
+		       END
 		FROM shares
 		LEFT JOIN share_expected_files expected ON expected.share_id = shares.id
 		WHERE shares.owner_id = ? AND shares.deleted_at IS NULL
 		  AND (? = '' OR CASE
-		         WHEN shares.status = ? AND shares.expires_at IS NOT NULL AND shares.expires_at <= unixepoch() THEN ?
+		         WHEN shares.status = ? AND shares.expires_at IS NOT NULL AND shares.expires_at <= ? THEN ?
 		         ELSE shares.status
 		       END = ?)
 		GROUP BY shares.id
 		ORDER BY shares.created_at DESC, shares.rowid DESC
-	`, StatusActive, StatusExpired, ownerID, status, StatusActive, StatusExpired, status)
+	`, StatusActive, now, StatusExpired, ownerID, status, StatusActive, now, StatusExpired, status)
 	if err != nil {
 		return nil, fmt.Errorf("list owner shares: %w", err)
 	}
@@ -451,16 +514,86 @@ func (service *Service) ListOwner(ctx context.Context, ownerID int64, status str
 	return ownerShares, nil
 }
 
+func (service *Service) UpdateOwner(ctx context.Context, ownerID int64, shareID string, update ShareUpdate) (OwnerShare, error) {
+	now := service.now().Unix()
+	if update.Title == nil && update.Message == nil && !update.ExpiresAt.Set {
+		return OwnerShare{}, ErrInvalid
+	}
+	if update.ExpiresAt.Set && update.ExpiresAt.Value != nil && *update.ExpiresAt.Value <= now {
+		return OwnerShare{}, ErrInvalid
+	}
+
+	tx, err := service.db.BeginTx(ctx, nil)
+	if err != nil {
+		return OwnerShare{}, fmt.Errorf("begin share update: %w", err)
+	}
+	defer tx.Rollback()
+	var status, title, message string
+	var expiresAt sql.NullInt64
+	err = tx.QueryRowContext(ctx, `
+		SELECT status, title, message, expires_at
+		FROM shares
+		WHERE id = ? AND owner_id = ? AND deleted_at IS NULL
+	`, shareID, ownerID).Scan(&status, &title, &message, &expiresAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return OwnerShare{}, ErrNotFound
+	}
+	if err != nil {
+		return OwnerShare{}, fmt.Errorf("load share for update: %w", err)
+	}
+	if status != StatusPending && status != StatusActive {
+		return OwnerShare{}, ErrConflict
+	}
+	if status == StatusActive && expiresAt.Valid && expiresAt.Int64 <= now-24*60*60 {
+		return OwnerShare{}, ErrConflict
+	}
+	if update.Title != nil {
+		title, err = normalizedTitle(*update.Title)
+		if err != nil {
+			return OwnerShare{}, err
+		}
+	}
+	if update.Message != nil {
+		if !validMessage(*update.Message) {
+			return OwnerShare{}, ErrInvalid
+		}
+		message = *update.Message
+	}
+	if update.ExpiresAt.Set {
+		if update.ExpiresAt.Value == nil {
+			expiresAt = sql.NullInt64{}
+		} else {
+			expiresAt = sql.NullInt64{Int64: *update.ExpiresAt.Value, Valid: true}
+		}
+	}
+	var expiration any
+	if expiresAt.Valid {
+		expiration = expiresAt.Int64
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE shares
+		SET title = ?, message = ?, expires_at = ?, updated_at = ?
+		WHERE id = ? AND owner_id = ? AND deleted_at IS NULL
+	`, title, message, expiration, now, shareID, ownerID); err != nil {
+		return OwnerShare{}, fmt.Errorf("update share: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return OwnerShare{}, fmt.Errorf("commit share update: %w", err)
+	}
+	return service.GetOwner(ctx, ownerID, shareID)
+}
+
 func (service *Service) GetPublic(ctx context.Context, token string) (PublicShare, error) {
 	var shareID string
 	var share PublicShare
 	var expiresAt sql.NullInt64
+	now := service.now().Unix()
 	err := service.db.QueryRowContext(ctx, `
 		SELECT id, title, message, expires_at
 		FROM shares
 		WHERE public_token = ? AND status = ? AND deleted_at IS NULL
-		  AND (expires_at IS NULL OR expires_at > unixepoch())
-	`, token, StatusActive).Scan(&shareID, &share.Title, &share.Message, &expiresAt)
+		  AND (expires_at IS NULL OR expires_at > ?)
+	`, token, StatusActive, now).Scan(&shareID, &share.Title, &share.Message, &expiresAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return PublicShare{}, ErrNotFound
 	}
@@ -495,14 +628,15 @@ func (service *Service) GetPublic(ctx context.Context, token string) (PublicShar
 
 func (service *Service) GetPublicFile(ctx context.Context, token, fileID string) (PublicDownload, error) {
 	var file PublicDownload
+	now := service.now().Unix()
 	err := service.db.QueryRowContext(ctx, `
 		SELECT files.id, files.storage_key, files.original_name, files.content_type, files.size_bytes
 		FROM files
 		JOIN shares ON shares.id = files.share_id
 		WHERE shares.public_token = ? AND files.id = ?
 		  AND shares.status = ? AND shares.deleted_at IS NULL
-		  AND (shares.expires_at IS NULL OR shares.expires_at > unixepoch())
-	`, token, fileID, StatusActive).Scan(&file.ID, &file.StorageKey, &file.Name, &file.ContentType, &file.SizeBytes)
+		  AND (shares.expires_at IS NULL OR shares.expires_at > ?)
+	`, token, fileID, StatusActive, now).Scan(&file.ID, &file.StorageKey, &file.Name, &file.ContentType, &file.SizeBytes)
 	if errors.Is(err, sql.ErrNoRows) {
 		return PublicDownload{}, ErrNotFound
 	}
@@ -514,11 +648,12 @@ func (service *Service) GetPublicFile(ctx context.Context, token, fileID string)
 
 func (service *Service) GetPublicDownloads(ctx context.Context, token string) ([]PublicDownload, error) {
 	var shareID string
+	now := service.now().Unix()
 	err := service.db.QueryRowContext(ctx, `
 		SELECT id FROM shares
 		WHERE public_token = ? AND status = ? AND deleted_at IS NULL
-		  AND (expires_at IS NULL OR expires_at > unixepoch())
-	`, token, StatusActive).Scan(&shareID)
+		  AND (expires_at IS NULL OR expires_at > ?)
+	`, token, StatusActive, now).Scan(&shareID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -569,6 +704,26 @@ func safeFilename(name string) string {
 		return ""
 	}
 	return name
+}
+
+func normalizedTitle(title string) (string, error) {
+	title = strings.TrimSpace(title)
+	if title == "" {
+		return "Shared files", nil
+	}
+	if utf8.RuneCountInString(title) > 255 || strings.IndexFunc(title, unicode.IsControl) >= 0 {
+		return "", ErrInvalid
+	}
+	return title, nil
+}
+
+func validMessage(message string) bool {
+	if utf8.RuneCountInString(message) > 4000 {
+		return false
+	}
+	return strings.IndexFunc(message, func(character rune) bool {
+		return unicode.IsControl(character) && character != '\n' && character != '\r' && character != '\t'
+	}) < 0
 }
 
 func contentType(value string) string {

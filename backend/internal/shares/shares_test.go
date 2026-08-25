@@ -161,8 +161,15 @@ func TestExistingNonExpiringShareRemainsReadable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get existing owner share: %v", err)
 	}
-	if owner.ExpiresAt != nil || owner.PublicPath == "" {
+	if owner.ExpiresAt != nil || owner.PublicPath == "" || owner.CompletedFiles != 1 || len(owner.ExpectedFiles) != 1 || owner.ExpectedFiles[0].Name != "existing.txt" {
 		t.Fatalf("unexpected existing owner share: %#v", owner)
+	}
+	listed, err := service.ListOwner(context.Background(), 1, "")
+	if err != nil {
+		t.Fatalf("list existing owner share: %v", err)
+	}
+	if len(listed) != 1 || listed[0].ExpectedFiles != 1 || listed[0].CompletedFiles != 1 {
+		t.Fatalf("unexpected existing owner summary: %#v", listed)
 	}
 	public, err := service.GetPublic(context.Background(), "existing-token")
 	if err != nil {
@@ -266,6 +273,101 @@ func TestOwnerSharesAreNewestFirstWithEffectiveStatusFilters(t *testing.T) {
 	}
 	if _, err := service.ListOwner(context.Background(), 1, "unknown"); !errors.Is(err, shares.ErrInvalid) {
 		t.Fatalf("expected invalid status filter, got %v", err)
+	}
+}
+
+func TestExpiredShareCanBeEditedAndRestoredWithinGrace(t *testing.T) {
+	db := openDatabase(t)
+	now := time.Date(2026, time.August, 24, 12, 0, 0, 0, time.UTC)
+	service := shares.New(db, shares.Limits{MaxFileSize: 10, MaxBatchSize: 20, MaxFiles: 2}, shares.WithClock(func() time.Time { return now }))
+	if _, err := db.Exec(`
+		INSERT INTO shares (id, owner_id, public_token, title, message, status, expires_at)
+		VALUES ('expired-edit', 1, 'same-token', 'Old title', '', 'active', ?)
+	`, now.Add(-time.Hour).Unix()); err != nil {
+		t.Fatalf("insert expired share: %v", err)
+	}
+
+	title := "Updated title"
+	message := "A plain-text message."
+	edited, err := service.UpdateOwner(context.Background(), 1, "expired-edit", shares.ShareUpdate{Title: &title, Message: &message})
+	if err != nil {
+		t.Fatalf("edit expired share: %v", err)
+	}
+	if edited.Status != shares.StatusExpired || edited.PublicPath != "" || edited.Title != title || edited.Message != message {
+		t.Fatalf("title-only update changed expired access: %#v", edited)
+	}
+
+	restored, err := service.UpdateOwner(context.Background(), 1, "expired-edit", shares.ShareUpdate{
+		ExpiresAt: shares.ExpirationUpdate{Set: true},
+	})
+	if err != nil {
+		t.Fatalf("restore expired share: %v", err)
+	}
+	if restored.Status != shares.StatusActive || restored.ExpiresAt != nil || restored.PublicToken != "same-token" || restored.PublicPath == "" {
+		t.Fatalf("expired share was not restored with the same token: %#v", restored)
+	}
+}
+
+func TestExpiredSharePublicAccessCanBeRestoredBeforeGraceEnds(t *testing.T) {
+	db := openDatabase(t)
+	now := time.Date(2026, time.August, 24, 12, 0, 0, 0, time.UTC)
+	service := shares.New(db, shares.Limits{MaxFileSize: 10, MaxBatchSize: 20, MaxFiles: 2}, shares.WithClock(func() time.Time { return now }))
+	active := createActiveShare(t, service, 1, "file.txt", "stored-file", 4)
+	originalExpiration := *active.ExpiresAt
+
+	now = time.Unix(originalExpiration, 0)
+	if _, err := service.GetPublic(context.Background(), active.PublicToken); !errors.Is(err, shares.ErrNotFound) {
+		t.Fatalf("expected public page to expire at its deadline, got %v", err)
+	}
+	if _, err := service.GetPublicFile(context.Background(), active.PublicToken, "stored-file"); !errors.Is(err, shares.ErrNotFound) {
+		t.Fatalf("expected public file to expire at its deadline, got %v", err)
+	}
+	if _, err := service.GetPublicDownloads(context.Background(), active.PublicToken); !errors.Is(err, shares.ErrNotFound) {
+		t.Fatalf("expected public ZIP to expire at its deadline, got %v", err)
+	}
+
+	now = time.Unix(originalExpiration+24*60*60-1, 0)
+	future := now.Add(time.Hour).Unix()
+	restored, err := service.UpdateOwner(context.Background(), 1, active.ID, shares.ShareUpdate{
+		ExpiresAt: shares.ExpirationUpdate{Set: true, Value: &future},
+	})
+	if err != nil {
+		t.Fatalf("restore immediately before grace ends: %v", err)
+	}
+	if restored.Status != shares.StatusActive || restored.PublicToken != active.PublicToken || restored.ExpiresAt == nil || *restored.ExpiresAt != future {
+		t.Fatalf("unexpected restored share: %#v", restored)
+	}
+	if _, err := service.GetPublic(context.Background(), active.PublicToken); err != nil {
+		t.Fatalf("load restored public page: %v", err)
+	}
+	if _, err := service.GetPublicFile(context.Background(), active.PublicToken, "stored-file"); err != nil {
+		t.Fatalf("load restored public file: %v", err)
+	}
+	if _, err := service.GetPublicDownloads(context.Background(), active.PublicToken); err != nil {
+		t.Fatalf("load restored public ZIP: %v", err)
+	}
+}
+
+func TestShareCannotBeRestoredAfterGrace(t *testing.T) {
+	db := openDatabase(t)
+	now := time.Date(2026, time.August, 24, 12, 0, 0, 0, time.UTC)
+	service := shares.New(db, shares.Limits{MaxFileSize: 10, MaxBatchSize: 20, MaxFiles: 2}, shares.WithClock(func() time.Time { return now }))
+	if _, err := db.Exec(`
+		INSERT INTO shares (id, owner_id, public_token, title, status, expires_at)
+		VALUES ('grace-elapsed', 1, 'elapsed-token', 'Expired', 'active', ?)
+	`, now.Add(-24*time.Hour).Unix()); err != nil {
+		t.Fatalf("insert expired share: %v", err)
+	}
+	future := now.Add(time.Hour).Unix()
+	_, err := service.UpdateOwner(context.Background(), 1, "grace-elapsed", shares.ShareUpdate{
+		ExpiresAt: shares.ExpirationUpdate{Set: true, Value: &future},
+	})
+	if !errors.Is(err, shares.ErrConflict) {
+		t.Fatalf("expected elapsed grace conflict, got %v", err)
+	}
+	stolenTitle := "Stolen"
+	if _, err := service.UpdateOwner(context.Background(), 2, "grace-elapsed", shares.ShareUpdate{Title: &stolenTitle}); !errors.Is(err, shares.ErrNotFound) {
+		t.Fatalf("expected concealed ownership failure, got %v", err)
 	}
 }
 

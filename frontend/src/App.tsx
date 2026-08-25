@@ -9,6 +9,7 @@ import {
   getCurrentUser,
   getOwnerShares,
   getPublicShare,
+  getShare,
   getUploadConfig,
   publicDownloadAllURL,
   publicFileURL,
@@ -16,7 +17,9 @@ import {
   type OwnerShare,
   type OwnerShareSummary,
   type PublicShare,
+  type ShareUpdate,
   type UploadConfig,
+  updateShare,
 } from "./api";
 import {
   prepareShareUpload,
@@ -125,6 +128,16 @@ function OwnerApp() {
             }
           />
           <Route path="about" element={<About />} />
+          <Route
+            path="shares/:id"
+            element={
+              <ShareDetail
+                onUpdated={() =>
+                  setOwnerSharesVersion((version) => version + 1)
+                }
+              />
+            }
+          />
           <Route path="*" element={<NotFound />} />
         </Routes>
       </main>
@@ -266,11 +279,9 @@ function OwnerShares({ shares }: { shares: OwnerShareSummary[] }) {
                   {share.status}
                 </span>
                 <h3>
-                  {share.publicPath ? (
-                    <a href={share.publicPath}>{share.title}</a>
-                  ) : (
-                    share.title
-                  )}
+                  <NavLink to={`/shares/${encodeURIComponent(share.id)}`}>
+                    {share.title}
+                  </NavLink>
                 </h3>
               </div>
               <div className="share-summary">
@@ -290,6 +301,175 @@ function OwnerShares({ shares }: { shares: OwnerShareSummary[] }) {
 function formatShareDate(expiresAt: number | null) {
   if (expiresAt === null) return "No expiration";
   return `Expires ${new Date(expiresAt * 1000).toLocaleDateString()}`;
+}
+
+function ShareDetail({ onUpdated }: { onUpdated: () => void }) {
+  const { id = "" } = useParams();
+  const [share, setShare] = useState<OwnerShare | null>(null);
+  const [title, setTitle] = useState("");
+  const [message, setMessage] = useState("");
+  const [expiration, setExpiration] = useState("");
+  const [noExpiration, setNoExpiration] = useState(false);
+  const [loadingError, setLoadingError] = useState(false);
+  const [saveError, setSaveError] = useState("");
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setShare(null);
+    setLoadingError(false);
+    getShare(id, controller.signal)
+      .then((loaded) => {
+        setShare(loaded);
+        setTitle(loaded.title);
+        setMessage(loaded.message);
+        setNoExpiration(loaded.expiresAt === null);
+        setExpiration(toDateTimeLocal(loaded.expiresAt));
+      })
+      .catch((error: unknown) => {
+        if (!(error instanceof DOMException && error.name === "AbortError")) {
+          setLoadingError(true);
+        }
+      });
+    return () => controller.abort();
+  }, [id]);
+
+  if (loadingError) return <NotFound />;
+  if (!share) {
+    return (
+      <section className="content-page" role="status">
+        Loading share...
+      </section>
+    );
+  }
+
+  const save = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setSaveError("");
+    const update: ShareUpdate = {};
+    if (title !== share.title) update.title = title;
+    if (message !== share.message) update.message = message;
+    const originalExpiration = toDateTimeLocal(share.expiresAt);
+    const expirationChanged =
+      noExpiration !== (share.expiresAt === null) ||
+      (!noExpiration && expiration !== originalExpiration);
+    if (expirationChanged) {
+      if (noExpiration) {
+        update.expiresAt = null;
+      } else {
+        const expiresAt = new Date(expiration).getTime() / 1000;
+        if (!Number.isInteger(expiresAt)) {
+          setSaveError("Choose a valid expiration time.");
+          return;
+        }
+        update.expiresAt = expiresAt;
+      }
+    }
+    if (Object.keys(update).length === 0) {
+      return;
+    }
+    setSaving(true);
+    try {
+      const updated = await updateShare(id, update);
+      setShare(updated);
+      setTitle(updated.title);
+      setMessage(updated.message);
+      setNoExpiration(updated.expiresAt === null);
+      setExpiration(toDateTimeLocal(updated.expiresAt));
+      onUpdated();
+    } catch {
+      setSaveError("The share could not be updated or restored.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <section className="share-detail">
+      <NavLink className="text-link" to="/">
+        Back to dashboard
+      </NavLink>
+      <div className="share-detail-heading">
+        <div>
+          <div className="eyebrow">Manage share</div>
+          <h1>{share.title}</h1>
+        </div>
+        <span className={`share-state share-state--${share.status}`}>
+          {share.status}
+        </span>
+      </div>
+      {share.status === "expired" && (
+        <p className="share-detail-notice">
+          This share is private. Choose a future expiration or no expiration to
+          restore the same public link during its grace period.
+        </p>
+      )}
+      {share.publicPath && (
+        <a className="open-public-share" href={share.publicPath}>
+          Open public share
+        </a>
+      )}
+      <form className="share-editor" onSubmit={save}>
+        <label>
+          Title
+          <input
+            value={title}
+            maxLength={255}
+            onChange={(event) => setTitle(event.target.value)}
+          />
+        </label>
+        <label>
+          Message
+          <textarea
+            value={message}
+            maxLength={4000}
+            rows={6}
+            onChange={(event) => setMessage(event.target.value)}
+          />
+        </label>
+        <label>
+          Expiration
+          <input
+            type="datetime-local"
+            value={expiration}
+            disabled={noExpiration}
+            required={!noExpiration}
+            onChange={(event) => setExpiration(event.target.value)}
+          />
+        </label>
+        <label className="checkbox-field">
+          <input
+            type="checkbox"
+            checked={noExpiration}
+            onChange={(event) => setNoExpiration(event.target.checked)}
+          />
+          No expiration
+        </label>
+        {saveError && <p role="alert">{saveError}</p>}
+        <button type="submit" disabled={saving}>
+          {saving ? "Saving..." : "Save changes"}
+        </button>
+      </form>
+      <div className="share-detail-files">
+        <h2>Files</h2>
+        <p>
+          {share.completedFiles}/{share.files.length} uploaded
+        </p>
+        <ul>
+          {share.files.map((file) => (
+            <li key={file.id}>{file.name}</li>
+          ))}
+        </ul>
+      </div>
+    </section>
+  );
+}
+
+function toDateTimeLocal(expiresAt: number | null) {
+  if (expiresAt === null) return "";
+  const date = new Date(expiresAt * 1000);
+  const local = new Date(date.getTime() - date.getTimezoneOffset() * 60_000);
+  return local.toISOString().slice(0, 16);
 }
 
 function UploadArea({

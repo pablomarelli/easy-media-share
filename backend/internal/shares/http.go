@@ -2,6 +2,7 @@ package shares
 
 import (
 	"archive/zip"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,6 +35,8 @@ func (handler *Handler) ServeHTTP(response http.ResponseWriter, request *http.Re
 		handler.listOwner(response, request)
 	case request.Method == http.MethodGet && strings.HasPrefix(request.URL.Path, "/api/shares/"):
 		handler.owner(response, request)
+	case request.Method == http.MethodPatch && strings.HasPrefix(request.URL.Path, "/api/shares/"):
+		handler.updateOwner(response, request)
 	case (request.Method == http.MethodGet || request.Method == http.MethodHead) && strings.HasPrefix(request.URL.Path, "/api/public/shares/"):
 		handler.public(response, request)
 	default:
@@ -107,6 +110,83 @@ func (handler *Handler) owner(response http.ResponseWriter, request *http.Reques
 		return
 	}
 	writeJSON(response, http.StatusOK, share)
+}
+
+func (handler *Handler) updateOwner(response http.ResponseWriter, request *http.Request) {
+	user, ok := auth.UserFromContext(request.Context())
+	if !ok {
+		writeError(response, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	id := strings.TrimPrefix(request.URL.Path, "/api/shares/")
+	if id == "" || strings.Contains(id, "/") {
+		http.NotFound(response, request)
+		return
+	}
+	update, err := decodeShareUpdate(request)
+	if err != nil {
+		writeError(response, http.StatusBadRequest, "invalid share update")
+		return
+	}
+	share, err := handler.service.UpdateOwner(request.Context(), user.ID, id, update)
+	switch {
+	case errors.Is(err, ErrInvalid):
+		writeError(response, http.StatusBadRequest, "invalid share update")
+	case errors.Is(err, ErrNotFound):
+		http.NotFound(response, request)
+	case errors.Is(err, ErrConflict):
+		writeError(response, http.StatusConflict, "share can no longer be restored")
+	case err != nil:
+		writeError(response, http.StatusInternalServerError, "could not update share")
+	default:
+		writeJSON(response, http.StatusOK, share)
+	}
+}
+
+func decodeShareUpdate(request *http.Request) (ShareUpdate, error) {
+	var fields map[string]json.RawMessage
+	decoder := json.NewDecoder(io.LimitReader(request.Body, 1<<20))
+	if err := decoder.Decode(&fields); err != nil || fields == nil {
+		return ShareUpdate{}, ErrInvalid
+	}
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return ShareUpdate{}, ErrInvalid
+	}
+	var update ShareUpdate
+	for name, raw := range fields {
+		switch name {
+		case "title":
+			if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+				return ShareUpdate{}, ErrInvalid
+			}
+			var title string
+			if err := json.Unmarshal(raw, &title); err != nil {
+				return ShareUpdate{}, ErrInvalid
+			}
+			update.Title = &title
+		case "message":
+			if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+				return ShareUpdate{}, ErrInvalid
+			}
+			var message string
+			if err := json.Unmarshal(raw, &message); err != nil {
+				return ShareUpdate{}, ErrInvalid
+			}
+			update.Message = &message
+		case "expiresAt":
+			update.ExpiresAt.Set = true
+			if !bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+				var expiresAt int64
+				if err := json.Unmarshal(raw, &expiresAt); err != nil {
+					return ShareUpdate{}, ErrInvalid
+				}
+				update.ExpiresAt.Value = &expiresAt
+			}
+		default:
+			return ShareUpdate{}, ErrInvalid
+		}
+	}
+	return update, nil
 }
 
 func (handler *Handler) public(response http.ResponseWriter, request *http.Request) {

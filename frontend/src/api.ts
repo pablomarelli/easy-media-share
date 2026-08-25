@@ -48,6 +48,12 @@ export type OwnerShareSummary = {
   publicPath?: string;
 };
 
+export type ShareUpdate = {
+  title?: string;
+  message?: string;
+  expiresAt?: number | null;
+};
+
 export type PublicShare = {
   title: string;
   message: string;
@@ -104,12 +110,31 @@ export async function createShare(
   return (await response.json()) as OwnerShare;
 }
 
-export async function getShare(id: string): Promise<OwnerShare> {
+export async function getShare(
+  id: string,
+  signal?: AbortSignal,
+): Promise<OwnerShare> {
   const response = await fetch(`/api/shares/${encodeURIComponent(id)}`, {
+    signal,
     headers: { Accept: "application/json" },
   });
   if (!response.ok) {
     throw new Error(`Share request failed with ${response.status}`);
+  }
+  return (await response.json()) as OwnerShare;
+}
+
+export async function updateShare(
+  id: string,
+  update: ShareUpdate,
+): Promise<OwnerShare> {
+  const response = await fetch(`/api/shares/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    headers: { Accept: "application/json", "Content-Type": "application/json" },
+    body: JSON.stringify(update),
+  });
+  if (!response.ok) {
+    throw new Error(`Share update failed with ${response.status}`);
   }
   return (await response.json()) as OwnerShare;
 }

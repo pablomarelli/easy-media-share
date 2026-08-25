@@ -443,6 +443,103 @@ h1 {
   font-weight: 700;
 }
 
+.share-detail {
+  padding: 4rem 0 6rem;
+}
+
+.share-detail > .text-link {
+  margin: 0 0 3rem;
+}
+
+.share-detail-heading {
+  display: flex;
+  align-items: end;
+  justify-content: space-between;
+  gap: 2rem;
+  padding-bottom: 1.5rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.share-detail h1 {
+  margin: 0.6rem 0 0;
+  font-size: clamp(2.5rem, 6vw, 5rem);
+}
+
+.share-detail-notice {
+  padding: 1rem;
+  color: #9a332b;
+  border: 1px solid currentcolor;
+}
+
+.open-public-share {
+  display: inline-block;
+  margin-top: 1.5rem;
+  color: var(--orange);
+  font-weight: 700;
+}
+
+.share-editor {
+  display: grid;
+  max-width: 760px;
+  gap: 1.25rem;
+  margin-top: 3rem;
+}
+
+.share-editor label:not(.checkbox-field) {
+  display: grid;
+  gap: 0.5rem;
+  font-weight: 700;
+}
+
+.share-editor input:not([type="checkbox"]),
+.share-editor textarea {
+  width: 100%;
+  padding: 0.85rem 1rem;
+  color: var(--ink);
+  background: rgba(255, 255, 255, 0.45);
+  border: 1px solid var(--line);
+  border-radius: 0;
+  font: inherit;
+}
+
+.share-editor textarea {
+  resize: vertical;
+}
+
+.checkbox-field {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  width: fit-content;
+  font-weight: 700;
+}
+
+.share-editor button {
+  width: fit-content;
+  padding: 0.8rem 1.1rem;
+  color: var(--paper);
+  background: var(--ink);
+  border: 0;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.share-editor button:disabled {
+  cursor: wait;
+  opacity: 0.55;
+}
+
+.share-detail-files {
+  margin-top: 4rem;
+  padding-top: 2rem;
+  border-top: 1px solid var(--line);
+}
+
+.share-detail-files ul {
+  padding-left: 1.2rem;
+}
+
 .status-grid article {
   min-height: 240px;
   padding: 1.75rem;
@@ -524,7 +621,8 @@ h1 {
   }
 
   .owner-shares-heading,
-  .owner-share-list li {
+  .owner-share-list li,
+  .share-detail-heading {
     align-items: flex-start;
     flex-direction: column;
   }

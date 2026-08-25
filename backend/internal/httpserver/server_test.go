@@ -106,6 +106,41 @@ func TestShareHTTPVisibilityAndOwnership(t *testing.T) {
 	if activePublic.StatusCode != http.StatusOK {
 		t.Fatalf("expected active public status %d, got %d", http.StatusOK, activePublic.StatusCode)
 	}
+	updateResponse := requestBody(t, ownerServer, http.MethodPatch, "/api/shares/"+pending.ID, `{
+		"title":"Weekend files",
+		"message":"Download anything you need.",
+		"expiresAt":null
+	}`)
+	defer updateResponse.Body.Close()
+	if updateResponse.StatusCode != http.StatusOK {
+		t.Fatalf("expected update status %d, got %d", http.StatusOK, updateResponse.StatusCode)
+	}
+	var updated shares.OwnerShare
+	if err := json.NewDecoder(updateResponse.Body).Decode(&updated); err != nil {
+		t.Fatalf("decode updated share: %v", err)
+	}
+	if updated.Title != "Weekend files" || updated.Message != "Download anything you need." || updated.ExpiresAt != nil {
+		t.Fatalf("unexpected updated share: %#v", updated)
+	}
+	updatedPublic := request(t, ownerServer, http.MethodGet, "/api/public/shares/"+pendingToken, "application/json")
+	defer updatedPublic.Body.Close()
+	var publicShare shares.PublicShare
+	if err := json.NewDecoder(updatedPublic.Body).Decode(&publicShare); err != nil {
+		t.Fatalf("decode updated public share: %v", err)
+	}
+	if publicShare.Title != updated.Title || publicShare.Message != updated.Message || publicShare.ExpiresAt != nil {
+		t.Fatalf("public metadata did not update immediately: %#v", publicShare)
+	}
+	invalidUpdate := requestBody(t, ownerServer, http.MethodPatch, "/api/shares/"+pending.ID, `{"unknown":true}`)
+	defer invalidUpdate.Body.Close()
+	if invalidUpdate.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected invalid update status %d, got %d", http.StatusBadRequest, invalidUpdate.StatusCode)
+	}
+	otherUpdate := requestBody(t, otherOwnerServer, http.MethodPatch, "/api/shares/"+pending.ID, `{"title":"Stolen"}`)
+	defer otherUpdate.Body.Close()
+	if otherUpdate.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected concealed update status %d, got %d", http.StatusNotFound, otherUpdate.StatusCode)
+	}
 }
 
 func TestCreateShareRequiresAuthentication(t *testing.T) {

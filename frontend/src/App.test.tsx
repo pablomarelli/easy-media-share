@@ -127,6 +127,113 @@ describe("App", () => {
       expect.anything(),
     );
   });
+
+  it("edits and restores an expired share", async () => {
+    let updates = 0;
+    const fetch = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation((input, init) => {
+        const url = String(input);
+        if (url.endsWith("/api/shares/share-1") && init?.method === "PATCH") {
+          updates += 1;
+          return Promise.resolve(
+            Response.json({
+              id: "share-1",
+              status: updates === 1 ? "expired" : "active",
+              title: "Restored files",
+              message: "Updated message",
+              expiresAt: updates === 1 ? 1787486400 : null,
+              files: [
+                {
+                  id: "file-1",
+                  position: 0,
+                  name: "archive.zip",
+                  contentType: "application/zip",
+                  sizeBytes: 10,
+                },
+              ],
+              completedFiles: 1,
+              ...(updates === 1
+                ? {}
+                : {
+                    publicToken: "same-token",
+                    publicPath: "/s/same-token",
+                  }),
+            }),
+          );
+        }
+        if (url.endsWith("/api/shares/share-1")) {
+          return Promise.resolve(
+            Response.json({
+              id: "share-1",
+              status: "expired",
+              title: "Old files",
+              message: "",
+              expiresAt: 1787486400,
+              files: [],
+              completedFiles: 1,
+            }),
+          );
+        }
+        if (url.endsWith("/api/shares"))
+          return Promise.resolve(Response.json([]));
+        if (url.endsWith("/api/uploads/config")) {
+          return Promise.resolve(
+            Response.json({
+              maxFileSize: 10,
+              maxDropSize: 20,
+              maxFilesPerDrop: 2,
+              chunkSize: 5,
+            }),
+          );
+        }
+        return Promise.resolve(userResponse());
+      });
+
+    render(
+      <MemoryRouter initialEntries={["/shares/share-1"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    const title = await screen.findByLabelText("Title");
+    fireEvent.change(title, { target: { value: "Restored files" } });
+    fireEvent.change(screen.getByLabelText("Message"), {
+      target: { value: "Updated message" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+
+    const firstPatch = await vi.waitFor(() => {
+      const calls = fetch.mock.calls.filter(
+        ([, init]) => init?.method === "PATCH",
+      );
+      expect(calls).toHaveLength(1);
+      return calls[0];
+    });
+    expect(JSON.parse(String(firstPatch[1]?.body))).toEqual({
+      title: "Restored files",
+      message: "Updated message",
+    });
+    expect(
+      screen.queryByRole("link", { name: "Open public share" }),
+    ).not.toBeInTheDocument();
+    await screen.findByRole("heading", { name: "Restored files" });
+    await screen.findByRole("button", { name: "Save changes" });
+
+    fireEvent.click(screen.getByLabelText("No expiration"));
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+
+    expect(
+      await screen.findByRole("link", { name: "Open public share" }),
+    ).toHaveAttribute("href", "/s/same-token");
+    const patchCalls = fetch.mock.calls.filter(
+      ([, init]) => init?.method === "PATCH",
+    );
+    expect(patchCalls[1]?.[0]).toBe("/api/shares/share-1");
+    expect(JSON.parse(String(patchCalls[1]?.[1]?.body))).toEqual({
+      expiresAt: null,
+    });
+  });
 });
 
 function userResponse(): Response {
