@@ -1,6 +1,9 @@
 package config
 
-import "testing"
+import (
+	"net/netip"
+	"testing"
+)
 
 func TestDevelopmentAuthMustBeExplicitlyEnabled(t *testing.T) {
 	t.Setenv("AUTH_MODE", AuthModeDevelopment)
@@ -40,5 +43,56 @@ func TestDefaultBatchAllowsOneHundredFiles(t *testing.T) {
 	}
 	if cfg.MaxFilesPerDrop != 100 {
 		t.Fatalf("expected default batch limit 100, got %d", cfg.MaxFilesPerDrop)
+	}
+}
+
+func TestDownloadConcurrencyDefaultsAndOverrides(t *testing.T) {
+	t.Setenv("MAX_CONCURRENT_FILE_DOWNLOADS_PER_IP", "")
+	t.Setenv("MAX_CONCURRENT_ZIP_DOWNLOADS_PER_IP", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("load defaults: %v", err)
+	}
+	if cfg.MaxConcurrentFileDownloadsPerIP != 4 || cfg.MaxConcurrentZIPDownloadsPerIP != 1 {
+		t.Fatalf("unexpected download defaults: %#v", cfg)
+	}
+
+	t.Setenv("MAX_CONCURRENT_FILE_DOWNLOADS_PER_IP", "6")
+	t.Setenv("MAX_CONCURRENT_ZIP_DOWNLOADS_PER_IP", "2")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("load overrides: %v", err)
+	}
+	if cfg.MaxConcurrentFileDownloadsPerIP != 6 || cfg.MaxConcurrentZIPDownloadsPerIP != 2 {
+		t.Fatalf("unexpected download overrides: %#v", cfg)
+	}
+}
+
+func TestDownloadConcurrencyMustBePositive(t *testing.T) {
+	t.Setenv("MAX_CONCURRENT_FILE_DOWNLOADS_PER_IP", "0")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected invalid file download limit")
+	}
+	t.Setenv("MAX_CONCURRENT_FILE_DOWNLOADS_PER_IP", "4")
+	t.Setenv("MAX_CONCURRENT_ZIP_DOWNLOADS_PER_IP", "invalid")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected invalid ZIP download limit")
+	}
+}
+
+func TestTrustedProxyCIDRs(t *testing.T) {
+	t.Setenv("TRUSTED_PROXY_CIDRS", " 10.0.0.0/8, 2001:db8::/32 ")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("load trusted proxies: %v", err)
+	}
+	want := []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("2001:db8::/32")}
+	if len(cfg.TrustedProxyCIDRs) != len(want) || cfg.TrustedProxyCIDRs[0] != want[0] || cfg.TrustedProxyCIDRs[1] != want[1] {
+		t.Fatalf("unexpected trusted proxies: %v", cfg.TrustedProxyCIDRs)
+	}
+
+	t.Setenv("TRUSTED_PROXY_CIDRS", "not-a-cidr")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected malformed trusted proxy CIDR")
 	}
 }

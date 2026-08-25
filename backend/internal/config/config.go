@@ -3,8 +3,10 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -14,21 +16,24 @@ const (
 )
 
 type Config struct {
-	Address             string
-	FrontendDir         string
-	DatabasePath        string
-	UploadDir           string
-	MaxFileSize         int64
-	MaxDropSize         int64
-	MaxFilesPerDrop     int
-	UploadChunkSize     int64
-	AbandonedUploadAge  time.Duration
-	AuthMode            string
-	DevelopmentAuth     bool
-	DevelopmentUserID   string
-	DevelopmentUsername string
-	DevelopmentEmail    string
-	DevelopmentName     string
+	Address                         string
+	FrontendDir                     string
+	DatabasePath                    string
+	UploadDir                       string
+	MaxFileSize                     int64
+	MaxDropSize                     int64
+	MaxFilesPerDrop                 int
+	UploadChunkSize                 int64
+	AbandonedUploadAge              time.Duration
+	MaxConcurrentFileDownloadsPerIP int
+	MaxConcurrentZIPDownloadsPerIP  int
+	TrustedProxyCIDRs               []netip.Prefix
+	AuthMode                        string
+	DevelopmentAuth                 bool
+	DevelopmentUserID               string
+	DevelopmentUsername             string
+	DevelopmentEmail                string
+	DevelopmentName                 string
 }
 
 func Load() (Config, error) {
@@ -52,23 +57,38 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	maxConcurrentFileDownloads, err := positiveInt("MAX_CONCURRENT_FILE_DOWNLOADS_PER_IP", 4)
+	if err != nil {
+		return Config{}, err
+	}
+	maxConcurrentZIPDownloads, err := positiveInt("MAX_CONCURRENT_ZIP_DOWNLOADS_PER_IP", 1)
+	if err != nil {
+		return Config{}, err
+	}
+	trustedProxyCIDRs, err := prefixes("TRUSTED_PROXY_CIDRS")
+	if err != nil {
+		return Config{}, err
+	}
 
 	cfg := Config{
-		Address:             envOrDefault("ADDR", ":8080"),
-		FrontendDir:         envOrDefault("FRONTEND_DIR", "../frontend/dist"),
-		DatabasePath:        envOrDefault("DATABASE_PATH", "../data/app.db"),
-		UploadDir:           envOrDefault("UPLOAD_DIR", "../data/uploads"),
-		MaxFileSize:         maxFileSize,
-		MaxDropSize:         maxDropSize,
-		MaxFilesPerDrop:     maxFilesPerDrop,
-		UploadChunkSize:     uploadChunkSize,
-		AbandonedUploadAge:  abandonedUploadAge,
-		AuthMode:            envOrDefault("AUTH_MODE", AuthModeAuthentik),
-		DevelopmentAuth:     os.Getenv("ALLOW_INSECURE_DEV_AUTH") == "true",
-		DevelopmentUserID:   envOrDefault("DEV_USER_ID", "local-development-user"),
-		DevelopmentUsername: envOrDefault("DEV_USER_USERNAME", "developer"),
-		DevelopmentEmail:    envOrDefault("DEV_USER_EMAIL", "developer@localhost"),
-		DevelopmentName:     envOrDefault("DEV_USER_NAME", "Local Developer"),
+		Address:                         envOrDefault("ADDR", ":8080"),
+		FrontendDir:                     envOrDefault("FRONTEND_DIR", "../frontend/dist"),
+		DatabasePath:                    envOrDefault("DATABASE_PATH", "../data/app.db"),
+		UploadDir:                       envOrDefault("UPLOAD_DIR", "../data/uploads"),
+		MaxFileSize:                     maxFileSize,
+		MaxDropSize:                     maxDropSize,
+		MaxFilesPerDrop:                 maxFilesPerDrop,
+		UploadChunkSize:                 uploadChunkSize,
+		AbandonedUploadAge:              abandonedUploadAge,
+		MaxConcurrentFileDownloadsPerIP: maxConcurrentFileDownloads,
+		MaxConcurrentZIPDownloadsPerIP:  maxConcurrentZIPDownloads,
+		TrustedProxyCIDRs:               trustedProxyCIDRs,
+		AuthMode:                        envOrDefault("AUTH_MODE", AuthModeAuthentik),
+		DevelopmentAuth:                 os.Getenv("ALLOW_INSECURE_DEV_AUTH") == "true",
+		DevelopmentUserID:               envOrDefault("DEV_USER_ID", "local-development-user"),
+		DevelopmentUsername:             envOrDefault("DEV_USER_USERNAME", "developer"),
+		DevelopmentEmail:                envOrDefault("DEV_USER_EMAIL", "developer@localhost"),
+		DevelopmentName:                 envOrDefault("DEV_USER_NAME", "Local Developer"),
 	}
 
 	if err := cfg.validate(); err != nil {
@@ -76,6 +96,23 @@ func Load() (Config, error) {
 	}
 
 	return cfg, nil
+}
+
+func prefixes(name string) ([]netip.Prefix, error) {
+	value := strings.TrimSpace(os.Getenv(name))
+	if value == "" {
+		return nil, nil
+	}
+	parts := strings.Split(value, ",")
+	result := make([]netip.Prefix, 0, len(parts))
+	for _, part := range parts {
+		prefix, err := netip.ParsePrefix(strings.TrimSpace(part))
+		if err != nil {
+			return nil, fmt.Errorf("%s must contain valid comma-separated CIDRs", name)
+		}
+		result = append(result, prefix.Masked())
+	}
+	return result, nil
 }
 
 func positiveInt64(name string, fallback int64) (int64, error) {

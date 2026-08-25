@@ -57,12 +57,18 @@ Development auth refuses to start unless `ALLOW_INSECURE_DEV_AUTH=true` is also 
 | `MAX_FILES_PER_DROP` | `100` | Maximum files per upload batch |
 | `UPLOAD_CHUNK_SIZE` | `5242880` | Bytes sent in each upload request |
 | `ABANDONED_UPLOAD_AGE` | `24h` | Age after which incomplete uploads are removed |
+| `MAX_CONCURRENT_FILE_DOWNLOADS_PER_IP` | `4` | Concurrent individual file downloads allowed per client IP |
+| `MAX_CONCURRENT_ZIP_DOWNLOADS_PER_IP` | `1` | Concurrent download-all ZIP streams allowed per client IP |
+| `TRUSTED_PROXY_CIDRS` | unset | Comma-separated proxy CIDRs allowed to supply `X-Forwarded-For` |
 | `AUTH_MODE` | `authentik` | `authentik` or `development` |
 | `ALLOW_INSECURE_DEV_AUTH` | unset | Required safety switch for development auth |
 | `DEV_USER_ID` | `local-development-user` | Development identity subject |
 | `DEV_USER_USERNAME` | `developer` | Development username |
 | `DEV_USER_EMAIL` | `developer@localhost` | Development email |
 | `DEV_USER_NAME` | `Local Developer` | Development display name |
+
+Only list application-facing proxies in `TRUSTED_PROXY_CIDRS`. Forwarded addresses from any other
+peer are ignored; with no trusted proxies configured, limits use the direct TCP peer address.
 
 ## Verification
 

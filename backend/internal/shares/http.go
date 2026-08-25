@@ -16,18 +16,48 @@ import (
 	"time"
 
 	"github.com/pablomarelli/easy-media-share/backend/internal/auth"
+	"github.com/pablomarelli/easy-media-share/backend/internal/clientip"
 )
 
 type Handler struct {
-	service         *Service
-	uploadDirectory string
+	service          *Service
+	uploadDirectory  string
+	downloads        *downloadLimiter
+	clientIPResolver func(*http.Request) string
 }
 
-func NewHandler(service *Service, uploadDirectory string) *Handler {
-	return &Handler{service: service, uploadDirectory: uploadDirectory}
+type HandlerOption func(*Handler)
+
+func WithDownloadConcurrency(fileLimit, zipLimit int) HandlerOption {
+	return func(handler *Handler) {
+		handler.downloads = newDownloadLimiter(fileLimit, zipLimit)
+	}
+}
+
+func WithClientIPResolver(resolver func(*http.Request) string) HandlerOption {
+	return func(handler *Handler) {
+		handler.clientIPResolver = resolver
+	}
+}
+
+func NewHandler(service *Service, uploadDirectory string, options ...HandlerOption) *Handler {
+	directClients := clientip.New(nil)
+	handler := &Handler{
+		service:          service,
+		uploadDirectory:  uploadDirectory,
+		downloads:        newDownloadLimiter(4, 1),
+		clientIPResolver: directClients.ClientIP,
+	}
+	for _, option := range options {
+		option(handler)
+	}
+	return handler
 }
 
 func (handler *Handler) ServeHTTP(response http.ResponseWriter, request *http.Request) {
+	if strings.HasPrefix(request.URL.Path, "/api/public/shares/") {
+		setPublicHeaders(response)
+	}
 	switch {
 	case request.Method == http.MethodPost && request.URL.Path == "/api/shares":
 		handler.create(response, request)
@@ -265,7 +295,6 @@ func decodeShareUpdate(request *http.Request) (ShareUpdate, error) {
 }
 
 func (handler *Handler) public(response http.ResponseWriter, request *http.Request) {
-	setPublicHeaders(response)
 	parts := strings.Split(strings.TrimPrefix(request.URL.Path, "/api/public/shares/"), "/")
 	if len(parts) == 2 && parts[0] != "" && parts[1] == "download" {
 		handler.downloadAll(response, request, parts[0])
@@ -301,6 +330,11 @@ func (handler *Handler) download(response http.ResponseWriter, request *http.Req
 		writeError(response, http.StatusInternalServerError, "could not load file")
 		return
 	}
+	release := handler.acquireDownload(response, request, downloadFile)
+	if release == nil {
+		return
+	}
+	defer release()
 	stored, err := handler.openPublicFile(file)
 	if err != nil {
 		slog.Error("open public file", "file_id", file.ID, "error", err)
@@ -328,6 +362,17 @@ func (handler *Handler) downloadAll(response http.ResponseWriter, request *http.
 		writeError(response, http.StatusInternalServerError, "could not load files")
 		return
 	}
+	if request.Method == http.MethodHead {
+		response.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": "shared-files.zip"}))
+		response.Header().Set("Content-Type", "application/zip")
+		response.WriteHeader(http.StatusOK)
+		return
+	}
+	release := handler.acquireDownload(response, request, downloadZIP)
+	if release == nil {
+		return
+	}
+	defer release()
 	storedFiles := make([]*os.File, 0, len(files))
 	for _, file := range files {
 		stored, err := handler.openPublicFile(file)
@@ -350,11 +395,6 @@ func (handler *Handler) downloadAll(response http.ResponseWriter, request *http.
 	disposition := mime.FormatMediaType("attachment", map[string]string{"filename": "shared-files.zip"})
 	response.Header().Set("Content-Disposition", disposition)
 	response.Header().Set("Content-Type", "application/zip")
-	if request.Method == http.MethodHead {
-		response.WriteHeader(http.StatusOK)
-		return
-	}
-
 	archive := zip.NewWriter(response)
 	usedNames := make(map[string]struct{}, len(files))
 	for index, file := range files {
@@ -372,6 +412,23 @@ func (handler *Handler) downloadAll(response http.ResponseWriter, request *http.
 	if err := archive.Close(); err != nil {
 		slog.Error("finish public ZIP", "error", err)
 	}
+}
+
+func (handler *Handler) acquireDownload(response http.ResponseWriter, request *http.Request, kind downloadKind) func() {
+	if request.Method != http.MethodGet {
+		return func() {}
+	}
+	release, ok := handler.downloads.acquire(handler.clientIPResolver(request), kind)
+	if !ok {
+		writeDownloadLimit(response)
+		return nil
+	}
+	return release
+}
+
+func writeDownloadLimit(response http.ResponseWriter) {
+	response.Header().Set("Retry-After", "1")
+	writeError(response, http.StatusTooManyRequests, "too many concurrent downloads")
 }
 
 func (handler *Handler) openPublicFile(file PublicDownload) (*os.File, error) {

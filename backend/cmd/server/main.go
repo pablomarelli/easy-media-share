@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/pablomarelli/easy-media-share/backend/internal/auth"
+	"github.com/pablomarelli/easy-media-share/backend/internal/clientip"
 	"github.com/pablomarelli/easy-media-share/backend/internal/config"
 	"github.com/pablomarelli/easy-media-share/backend/internal/database"
 	"github.com/pablomarelli/easy-media-share/backend/internal/httpserver"
@@ -72,10 +73,16 @@ func run() error {
 	if _, err := fs.Stat(frontend, "index.html"); err != nil {
 		slog.Warn("frontend build not found; use the Vite server during development", "directory", cfg.FrontendDir)
 	}
+	clientIPs := clientip.New(cfg.TrustedProxyCIDRs)
 
 	server := &http.Server{
-		Addr:              cfg.Address,
-		Handler:           httpserver.New(frontend, version, authenticate, uploadService, uploadService.ConfigHandler, shares.NewHandler(shareService, cfg.UploadDir)),
+		Addr: cfg.Address,
+		Handler: httpserver.New(frontend, version, authenticate, uploadService, uploadService.ConfigHandler, shares.NewHandler(
+			shareService,
+			cfg.UploadDir,
+			shares.WithDownloadConcurrency(cfg.MaxConcurrentFileDownloadsPerIP, cfg.MaxConcurrentZIPDownloadsPerIP),
+			shares.WithClientIPResolver(clientIPs.ClientIP),
+		)),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 	}
