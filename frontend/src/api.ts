@@ -54,6 +54,11 @@ export type ShareUpdate = {
   expiresAt?: number | null;
 };
 
+export type OwnerPublicLink = {
+  publicToken: string;
+  publicPath: string;
+};
+
 export type PublicShare = {
   title: string;
   message: string;
@@ -137,6 +142,20 @@ export async function updateShare(
     throw new Error(`Share update failed with ${response.status}`);
   }
   return (await response.json()) as OwnerShare;
+}
+
+export async function rotateShareToken(id: string): Promise<OwnerPublicLink> {
+  const response = await fetch(
+    `/api/shares/${encodeURIComponent(id)}/rotate-token`,
+    {
+      method: "POST",
+      headers: { Accept: "application/json" },
+    },
+  );
+  if (!response.ok) {
+    throw new Error(`Share token rotation failed with ${response.status}`);
+  }
+  return (await response.json()) as OwnerPublicLink;
 }
 
 export async function getOwnerShares(

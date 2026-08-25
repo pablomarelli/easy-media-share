@@ -6,6 +6,7 @@ import { App } from "./App";
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe("App", () => {
@@ -197,6 +198,12 @@ describe("App", () => {
     );
 
     const title = await screen.findByLabelText("Title");
+    expect(
+      screen.queryByRole("button", { name: "Copy link" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Rotate link" }),
+    ).not.toBeInTheDocument();
     fireEvent.change(title, { target: { value: "Restored files" } });
     fireEvent.change(screen.getByLabelText("Message"), {
       target: { value: "Updated message" },
@@ -234,7 +241,187 @@ describe("App", () => {
       expiresAt: null,
     });
   });
+
+  it("copies and rotates an active share link", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", {
+      ...navigator,
+      clipboard: { writeText },
+    });
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    const fetch = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation((input, init) => {
+        const url = String(input);
+        if (
+          url.endsWith("/api/shares/share-1/rotate-token") &&
+          init?.method === "POST"
+        ) {
+          return Promise.resolve(
+            Response.json({
+              publicToken: "new-token",
+              publicPath: "/s/new-token",
+            }),
+          );
+        }
+        if (url.endsWith("/api/shares/share-1")) {
+          return Promise.resolve(Response.json(ownerShare("old-token")));
+        }
+        if (url.endsWith("/api/shares"))
+          return Promise.resolve(Response.json([]));
+        if (url.endsWith("/api/uploads/config")) {
+          return Promise.resolve(
+            Response.json({
+              maxFileSize: 10,
+              maxDropSize: 20,
+              maxFilesPerDrop: 2,
+              chunkSize: 5,
+            }),
+          );
+        }
+        return Promise.resolve(userResponse());
+      });
+
+    render(
+      <MemoryRouter initialEntries={["/shares/share-1"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: "Copy link" }));
+    await vi.waitFor(() =>
+      expect(writeText).toHaveBeenCalledWith(
+        `${window.location.origin}/s/old-token`,
+      ),
+    );
+    expect(await screen.findByText("Link copied.")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Rotate link" }));
+    expect(
+      await screen.findByRole("link", { name: "Open public share" }),
+    ).toHaveAttribute("href", "/s/new-token");
+    expect(fetch).toHaveBeenCalledWith(
+      "/api/shares/share-1/rotate-token",
+      expect.objectContaining({ method: "POST" }),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Copy link" }));
+    await vi.waitFor(() =>
+      expect(writeText).toHaveBeenLastCalledWith(
+        `${window.location.origin}/s/new-token`,
+      ),
+    );
+  });
+
+  it("hides stale link controls when an active share reaches expiration", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url.endsWith("/api/shares/share-1")) {
+        return Promise.resolve(
+          Response.json({
+            ...ownerShare("expired-token"),
+            expiresAt: Math.floor(Date.now() / 1000) - 1,
+          }),
+        );
+      }
+      if (url.endsWith("/api/shares"))
+        return Promise.resolve(Response.json([]));
+      if (url.endsWith("/api/uploads/config")) {
+        return Promise.resolve(
+          Response.json({
+            maxFileSize: 10,
+            maxDropSize: 20,
+            maxFilesPerDrop: 2,
+            chunkSize: 5,
+          }),
+        );
+      }
+      return Promise.resolve(userResponse());
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/shares/share-1"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText("expired")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Public link")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Copy link" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Rotate link" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("withholds a link when rotation cannot be confirmed", async () => {
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    let ownerLoads = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = String(input);
+      if (
+        url.endsWith("/api/shares/share-1/rotate-token") &&
+        init?.method === "POST"
+      ) {
+        return Promise.reject(new TypeError("connection lost"));
+      }
+      if (url.endsWith("/api/shares/share-1")) {
+        ownerLoads += 1;
+        return ownerLoads === 1
+          ? Promise.resolve(Response.json(ownerShare("old-token")))
+          : Promise.reject(new TypeError("connection lost"));
+      }
+      if (url.endsWith("/api/shares"))
+        return Promise.resolve(Response.json([]));
+      if (url.endsWith("/api/uploads/config")) {
+        return Promise.resolve(
+          Response.json({
+            maxFileSize: 10,
+            maxDropSize: 20,
+            maxFilesPerDrop: 2,
+            chunkSize: 5,
+          }),
+        );
+      }
+      return Promise.resolve(userResponse());
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/shares/share-1"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: "Rotate link" }));
+    expect(
+      await screen.findByText(
+        "The current link could not be confirmed. Reload before sharing it.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByLabelText("Public link")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("link", { name: "Open public share" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Rotate link" }),
+    ).not.toBeInTheDocument();
+  });
 });
+
+function ownerShare(token: string) {
+  return {
+    id: "share-1",
+    status: "active",
+    title: "Shared files",
+    message: "",
+    expiresAt: Math.floor(Date.now() / 1000) + 3600,
+    files: [],
+    completedFiles: 0,
+    publicToken: token,
+    publicPath: `/s/${token}`,
+  };
+}
 
 function userResponse(): Response {
   return Response.json({

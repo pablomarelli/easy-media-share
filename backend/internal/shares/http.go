@@ -37,6 +37,8 @@ func (handler *Handler) ServeHTTP(response http.ResponseWriter, request *http.Re
 		handler.owner(response, request)
 	case request.Method == http.MethodPatch && strings.HasPrefix(request.URL.Path, "/api/shares/"):
 		handler.updateOwner(response, request)
+	case request.Method == http.MethodPost && strings.HasPrefix(request.URL.Path, "/api/shares/") && strings.HasSuffix(request.URL.Path, "/rotate-token"):
+		handler.rotateOwnerToken(response, request)
 	case (request.Method == http.MethodGet || request.Method == http.MethodHead) && strings.HasPrefix(request.URL.Path, "/api/public/shares/"):
 		handler.public(response, request)
 	default:
@@ -138,6 +140,30 @@ func (handler *Handler) updateOwner(response http.ResponseWriter, request *http.
 		writeError(response, http.StatusConflict, "share can no longer be restored")
 	case err != nil:
 		writeError(response, http.StatusInternalServerError, "could not update share")
+	default:
+		writeJSON(response, http.StatusOK, share)
+	}
+}
+
+func (handler *Handler) rotateOwnerToken(response http.ResponseWriter, request *http.Request) {
+	user, ok := auth.UserFromContext(request.Context())
+	if !ok {
+		writeError(response, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	id := strings.TrimSuffix(strings.TrimPrefix(request.URL.Path, "/api/shares/"), "/rotate-token")
+	if id == "" || strings.Contains(id, "/") {
+		http.NotFound(response, request)
+		return
+	}
+	share, err := handler.service.RotateOwnerToken(request.Context(), user.ID, id)
+	switch {
+	case errors.Is(err, ErrNotFound):
+		http.NotFound(response, request)
+	case errors.Is(err, ErrConflict):
+		writeError(response, http.StatusConflict, "only active shares can rotate links")
+	case err != nil:
+		writeError(response, http.StatusInternalServerError, "could not rotate share link")
 	default:
 		writeJSON(response, http.StatusOK, share)
 	}

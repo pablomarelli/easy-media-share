@@ -78,6 +78,11 @@ type OwnerShareSummary struct {
 	PublicPath     string `json:"publicPath,omitempty"`
 }
 
+type OwnerPublicLink struct {
+	PublicToken string `json:"publicToken"`
+	PublicPath  string `json:"publicPath"`
+}
+
 type ExpirationUpdate struct {
 	Set   bool
 	Value *int64
@@ -581,6 +586,45 @@ func (service *Service) UpdateOwner(ctx context.Context, ownerID int64, shareID 
 		return OwnerShare{}, fmt.Errorf("commit share update: %w", err)
 	}
 	return service.GetOwner(ctx, ownerID, shareID)
+}
+
+func (service *Service) RotateOwnerToken(ctx context.Context, ownerID int64, shareID string) (OwnerPublicLink, error) {
+	now := service.now().Unix()
+	tx, err := service.db.BeginTx(ctx, nil)
+	if err != nil {
+		return OwnerPublicLink{}, fmt.Errorf("begin share token rotation: %w", err)
+	}
+	defer tx.Rollback()
+	var status string
+	var expiresAt sql.NullInt64
+	err = tx.QueryRowContext(ctx, `
+		SELECT status, expires_at
+		FROM shares
+		WHERE id = ? AND owner_id = ? AND deleted_at IS NULL
+	`, shareID, ownerID).Scan(&status, &expiresAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return OwnerPublicLink{}, ErrNotFound
+	}
+	if err != nil {
+		return OwnerPublicLink{}, fmt.Errorf("load share for token rotation: %w", err)
+	}
+	if status != StatusActive || (expiresAt.Valid && expiresAt.Int64 <= now) {
+		return OwnerPublicLink{}, ErrConflict
+	}
+	token, err := randomID(32)
+	if err != nil {
+		return OwnerPublicLink{}, fmt.Errorf("generate rotated public token: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE shares SET public_token = ?, updated_at = ?
+		WHERE id = ? AND owner_id = ? AND deleted_at IS NULL
+	`, token, now, shareID, ownerID); err != nil {
+		return OwnerPublicLink{}, fmt.Errorf("rotate public token: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return OwnerPublicLink{}, fmt.Errorf("commit public token rotation: %w", err)
+	}
+	return OwnerPublicLink{PublicToken: token, PublicPath: "/s/" + token}, nil
 }
 
 func (service *Service) GetPublic(ctx context.Context, token string) (PublicShare, error) {

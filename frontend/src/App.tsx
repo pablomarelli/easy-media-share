@@ -13,6 +13,7 @@ import {
   getUploadConfig,
   publicDownloadAllURL,
   publicFileURL,
+  rotateShareToken,
   type CurrentUser,
   type OwnerShare,
   type OwnerShareSummary,
@@ -313,11 +314,20 @@ function ShareDetail({ onUpdated }: { onUpdated: () => void }) {
   const [loadingError, setLoadingError] = useState(false);
   const [saveError, setSaveError] = useState("");
   const [saving, setSaving] = useState(false);
+  const [linkFeedback, setLinkFeedback] = useState<
+    { kind: "status" | "error"; message: string } | undefined
+  >();
+  const [rotating, setRotating] = useState(false);
+  const [copying, setCopying] = useState(false);
+  const [linkExpired, setLinkExpired] = useState(false);
+  const [linkUncertain, setLinkUncertain] = useState(false);
+  const linkOperation = useRef(false);
 
   useEffect(() => {
     const controller = new AbortController();
     setShare(null);
     setLoadingError(false);
+    setLinkUncertain(false);
     getShare(id, controller.signal)
       .then((loaded) => {
         setShare(loaded);
@@ -333,6 +343,25 @@ function ShareDetail({ onUpdated }: { onUpdated: () => void }) {
       });
     return () => controller.abort();
   }, [id]);
+
+  useEffect(() => {
+    setLinkExpired(false);
+    if (share?.status !== "active" || share.expiresAt === null) return;
+    let timer: number | undefined;
+    const checkExpiration = () => {
+      const remaining = share.expiresAt! * 1000 - Date.now();
+      if (remaining <= 0) {
+        setLinkExpired(true);
+        return;
+      }
+      timer = window.setTimeout(
+        checkExpiration,
+        Math.min(remaining, 2_147_483_647),
+      );
+    };
+    checkExpiration();
+    return () => window.clearTimeout(timer);
+  }, [share?.expiresAt, share?.status]);
 
   if (loadingError) return <NotFound />;
   if (!share) {
@@ -372,6 +401,7 @@ function ShareDetail({ onUpdated }: { onUpdated: () => void }) {
     try {
       const updated = await updateShare(id, update);
       setShare(updated);
+      setLinkUncertain(false);
       setTitle(updated.title);
       setMessage(updated.message);
       setNoExpiration(updated.expiresAt === null);
@@ -384,6 +414,83 @@ function ShareDetail({ onUpdated }: { onUpdated: () => void }) {
     }
   };
 
+  const publicURL = share.publicPath
+    ? new URL(share.publicPath, window.location.origin).href
+    : "";
+  const copyLink = async () => {
+    if (linkOperation.current) return;
+    linkOperation.current = true;
+    setCopying(true);
+    setLinkFeedback(undefined);
+    try {
+      await navigator.clipboard.writeText(publicURL);
+      setLinkFeedback({ kind: "status", message: "Link copied." });
+    } catch {
+      setLinkFeedback({
+        kind: "error",
+        message: "The link could not be copied. Select it and copy manually.",
+      });
+    } finally {
+      linkOperation.current = false;
+      setCopying(false);
+    }
+  };
+  const rotateLink = async () => {
+    if (linkOperation.current) return;
+    if (
+      !window.confirm(
+        "Rotate this link? The previous link will stop working immediately.",
+      )
+    ) {
+      return;
+    }
+    linkOperation.current = true;
+    setLinkFeedback(undefined);
+    setRotating(true);
+    try {
+      const rotated = await rotateShareToken(id);
+      setShare((current) => (current ? { ...current, ...rotated } : current));
+      setLinkUncertain(false);
+      setLinkFeedback({
+        kind: "status",
+        message: "Link rotated. The previous link no longer works.",
+      });
+      onUpdated();
+    } catch {
+      try {
+        const current = await getShare(id);
+        setShare(current);
+        setLinkUncertain(false);
+        if (current.publicPath && current.publicPath !== share.publicPath) {
+          setLinkFeedback({
+            kind: "status",
+            message: "Link rotated. The previous link no longer works.",
+          });
+          onUpdated();
+          return;
+        }
+      } catch {
+        setLinkUncertain(true);
+        setLinkFeedback({
+          kind: "error",
+          message:
+            "The current link could not be confirmed. Reload before sharing it.",
+        });
+        return;
+      }
+      setLinkFeedback({
+        kind: "error",
+        message: "The link could not be rotated.",
+      });
+    } finally {
+      linkOperation.current = false;
+      setRotating(false);
+    }
+  };
+
+  const displayStatus =
+    linkExpired && share.status === "active" ? "expired" : share.status;
+
   return (
     <section className="share-detail">
       <NavLink className="text-link" to="/">
@@ -394,20 +501,51 @@ function ShareDetail({ onUpdated }: { onUpdated: () => void }) {
           <div className="eyebrow">Manage share</div>
           <h1>{share.title}</h1>
         </div>
-        <span className={`share-state share-state--${share.status}`}>
-          {share.status}
+        <span className={`share-state share-state--${displayStatus}`}>
+          {displayStatus}
         </span>
       </div>
-      {share.status === "expired" && (
+      {displayStatus === "expired" && (
         <p className="share-detail-notice">
           This share is private. Choose a future expiration or no expiration to
           restore the same public link during its grace period.
         </p>
       )}
-      {share.publicPath && (
-        <a className="open-public-share" href={share.publicPath}>
-          Open public share
-        </a>
+      {share.publicPath && displayStatus === "active" && (
+        <div className="share-link-panel">
+          {!linkUncertain && (
+            <>
+              <label>
+                Public link
+                <input aria-label="Public link" readOnly value={publicURL} />
+              </label>
+              <div className="share-link-actions">
+                <button
+                  type="button"
+                  disabled={copying || rotating}
+                  onClick={copyLink}
+                >
+                  {copying ? "Copying..." : "Copy link"}
+                </button>
+                <a className="open-public-share" href={share.publicPath}>
+                  Open public share
+                </a>
+                <button
+                  type="button"
+                  disabled={saving || copying || rotating}
+                  onClick={rotateLink}
+                >
+                  {rotating ? "Rotating..." : "Rotate link"}
+                </button>
+              </div>
+            </>
+          )}
+          {linkFeedback && (
+            <p role={linkFeedback.kind === "error" ? "alert" : "status"}>
+              {linkFeedback.message}
+            </p>
+          )}
+        </div>
       )}
       <form className="share-editor" onSubmit={save}>
         <label>
@@ -446,7 +584,7 @@ function ShareDetail({ onUpdated }: { onUpdated: () => void }) {
           No expiration
         </label>
         {saveError && <p role="alert">{saveError}</p>}
-        <button type="submit" disabled={saving}>
+        <button type="submit" disabled={saving || rotating}>
           {saving ? "Saving..." : "Save changes"}
         </button>
       </form>

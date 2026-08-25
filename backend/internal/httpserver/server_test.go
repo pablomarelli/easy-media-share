@@ -42,6 +42,11 @@ func TestShareHTTPVisibilityAndOwnership(t *testing.T) {
 	if pending.Status != shares.StatusPending || pending.PublicToken != "" || pending.PublicPath != "" {
 		t.Fatalf("pending response exposed a public link: %#v", pending)
 	}
+	pendingRotation := requestBody(t, ownerServer, http.MethodPost, "/api/shares/"+pending.ID+"/rotate-token", "")
+	defer pendingRotation.Body.Close()
+	if pendingRotation.StatusCode != http.StatusConflict {
+		t.Fatalf("expected pending rotation status %d, got %d", http.StatusConflict, pendingRotation.StatusCode)
+	}
 	pendingList := request(t, ownerServer, http.MethodGet, "/api/shares?status=pending", "application/json")
 	defer pendingList.Body.Close()
 	if pendingList.StatusCode != http.StatusOK {
@@ -131,6 +136,28 @@ func TestShareHTTPVisibilityAndOwnership(t *testing.T) {
 	if publicShare.Title != updated.Title || publicShare.Message != updated.Message || publicShare.ExpiresAt != nil {
 		t.Fatalf("public metadata did not update immediately: %#v", publicShare)
 	}
+	rotation := requestBody(t, ownerServer, http.MethodPost, "/api/shares/"+pending.ID+"/rotate-token", "")
+	defer rotation.Body.Close()
+	if rotation.StatusCode != http.StatusOK {
+		t.Fatalf("expected rotation status %d, got %d", http.StatusOK, rotation.StatusCode)
+	}
+	var rotated shares.OwnerPublicLink
+	if err := json.NewDecoder(rotation.Body).Decode(&rotated); err != nil {
+		t.Fatalf("decode rotated share: %v", err)
+	}
+	if rotated.PublicToken == "" || rotated.PublicToken == pendingToken || rotated.PublicPath == updated.PublicPath {
+		t.Fatalf("unexpected rotated link: %#v", rotated)
+	}
+	oldPublic := request(t, ownerServer, http.MethodGet, "/api/public/shares/"+pendingToken, "application/json")
+	defer oldPublic.Body.Close()
+	if oldPublic.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected old token status %d, got %d", http.StatusNotFound, oldPublic.StatusCode)
+	}
+	newPublic := request(t, ownerServer, http.MethodGet, "/api/public/shares/"+rotated.PublicToken, "application/json")
+	defer newPublic.Body.Close()
+	if newPublic.StatusCode != http.StatusOK {
+		t.Fatalf("expected rotated token status %d, got %d", http.StatusOK, newPublic.StatusCode)
+	}
 	invalidUpdate := requestBody(t, ownerServer, http.MethodPatch, "/api/shares/"+pending.ID, `{"unknown":true}`)
 	defer invalidUpdate.Body.Close()
 	if invalidUpdate.StatusCode != http.StatusBadRequest {
@@ -140,6 +167,11 @@ func TestShareHTTPVisibilityAndOwnership(t *testing.T) {
 	defer otherUpdate.Body.Close()
 	if otherUpdate.StatusCode != http.StatusNotFound {
 		t.Fatalf("expected concealed update status %d, got %d", http.StatusNotFound, otherUpdate.StatusCode)
+	}
+	otherRotation := requestBody(t, otherOwnerServer, http.MethodPost, "/api/shares/"+pending.ID+"/rotate-token", "")
+	defer otherRotation.Body.Close()
+	if otherRotation.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected concealed rotation status %d, got %d", http.StatusNotFound, otherRotation.StatusCode)
 	}
 }
 
@@ -160,6 +192,11 @@ func TestCreateShareRequiresAuthentication(t *testing.T) {
 	defer listResponse.Body.Close()
 	if listResponse.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected list status %d, got %d", http.StatusUnauthorized, listResponse.StatusCode)
+	}
+	rotateResponse := requestBody(t, server, http.MethodPost, "/api/shares/share-id/rotate-token", "")
+	defer rotateResponse.Body.Close()
+	if rotateResponse.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected rotation status %d, got %d", http.StatusUnauthorized, rotateResponse.StatusCode)
 	}
 }
 

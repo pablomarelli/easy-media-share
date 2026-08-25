@@ -371,6 +371,57 @@ func TestShareCannotBeRestoredAfterGrace(t *testing.T) {
 	}
 }
 
+func TestOwnerCanRotateAnActiveShareToken(t *testing.T) {
+	db := openDatabase(t)
+	now := time.Date(2026, time.August, 25, 12, 0, 0, 0, time.UTC)
+	service := shares.New(db, shares.Limits{MaxFileSize: 10, MaxBatchSize: 20, MaxFiles: 2}, shares.WithClock(func() time.Time { return now }))
+	active := createActiveShare(t, service, 1, "file.txt", "rotated-file", 4)
+	oldToken := active.PublicToken
+
+	rotated, err := service.RotateOwnerToken(context.Background(), 1, active.ID)
+	if err != nil {
+		t.Fatalf("rotate active share token: %v", err)
+	}
+	if rotated.PublicToken == "" || rotated.PublicToken == oldToken || rotated.PublicPath != "/s/"+rotated.PublicToken {
+		t.Fatalf("unexpected rotated link: %#v", rotated)
+	}
+	if _, err := service.GetPublic(context.Background(), oldToken); !errors.Is(err, shares.ErrNotFound) {
+		t.Fatalf("expected old public page token to be invalid, got %v", err)
+	}
+	if _, err := service.GetPublicFile(context.Background(), oldToken, "rotated-file"); !errors.Is(err, shares.ErrNotFound) {
+		t.Fatalf("expected old public file token to be invalid, got %v", err)
+	}
+	if _, err := service.GetPublicDownloads(context.Background(), oldToken); !errors.Is(err, shares.ErrNotFound) {
+		t.Fatalf("expected old public ZIP token to be invalid, got %v", err)
+	}
+	public, err := service.GetPublic(context.Background(), rotated.PublicToken)
+	if err != nil || len(public.Files) != 1 || public.Files[0].Name != "file.txt" {
+		t.Fatalf("load rotated public share: %#v, %v", public, err)
+	}
+	owner, err := service.GetOwner(context.Background(), 1, active.ID)
+	if err != nil {
+		t.Fatalf("load owner after rotation: %v", err)
+	}
+	if owner.PublicToken != rotated.PublicToken || owner.ID != active.ID || owner.ExpiresAt == nil || *owner.ExpiresAt != *active.ExpiresAt || owner.CompletedFiles != active.CompletedFiles || len(owner.ExpectedFiles) != len(active.ExpectedFiles) {
+		t.Fatalf("rotation changed owner share data: %#v", owner)
+	}
+	if _, err := service.RotateOwnerToken(context.Background(), 2, active.ID); !errors.Is(err, shares.ErrNotFound) {
+		t.Fatalf("expected concealed rotation ownership failure, got %v", err)
+	}
+
+	pending, err := service.Create(context.Background(), 1, []shares.FileInput{{Name: "pending.txt", SizeBytes: 1}})
+	if err != nil {
+		t.Fatalf("create pending share: %v", err)
+	}
+	if _, err := service.RotateOwnerToken(context.Background(), 1, pending.ID); !errors.Is(err, shares.ErrConflict) {
+		t.Fatalf("expected pending rotation conflict, got %v", err)
+	}
+	now = time.Unix(*active.ExpiresAt, 0)
+	if _, err := service.RotateOwnerToken(context.Background(), 1, active.ID); !errors.Is(err, shares.ErrConflict) {
+		t.Fatalf("expected expired rotation conflict, got %v", err)
+	}
+}
+
 func openDatabase(t *testing.T) *sql.DB {
 	t.Helper()
 	db, err := database.Open(context.Background(), filepath.Join(t.TempDir(), "app.db"))
