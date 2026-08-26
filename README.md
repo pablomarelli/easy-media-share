@@ -13,6 +13,10 @@ The repository contains two independent applications:
 Development runs Go and Vite as separate processes. The production image builds the frontend and
 copies its static output beside the Go binary. Only the Go process runs in production.
 
+`VERSION` is the release source of truth. It uses `YYYY.MM.DD` for the first release of a day and
+appends `.1`, `.2`, and so on for additional releases that day. Production builds embed that
+calendar version in the Go binary and expose it through `/api/health`.
+
 SQLite stores application users and ownership metadata. Authentik owns production login sessions
 and forwards verified identity headers through Traefik; the backend provisions or refreshes the
 matching local user on every protected request.
@@ -92,6 +96,6 @@ Then open `http://localhost:8080` or request `http://localhost:8080/api/health`.
 
 ## Current Scope
 
-Stage 3 provides authenticated, resumable multi-file uploads with Uppy and tus. Upload limits are
-enforced in the browser and backend, completed file metadata is stored in SQLite, and abandoned
-uploads are cleaned from persistent storage. Public links and share management arrive in Stage 4.
+Stage 4 is complete. The MVP provides authenticated resumable batches, same-browser recovery,
+public links and downloads, owner lifecycle controls, expiration restoration, and durable automatic
+cleanup. Stage 5 adds the homelab deployment, release automation, backups, and observability.

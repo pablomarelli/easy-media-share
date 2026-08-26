@@ -45,4 +45,20 @@ jobs:
         run: make build
 
       - name: Build container
-        run: docker build --build-arg VERSION=${{ github.sha }} -t easy-media-share:ci .
+        run: docker build -t easy-media-share:ci .
+
+      - name: Verify container version
+        run: |
+          container=$(docker run --detach --publish 127.0.0.1::8080 easy-media-share:ci)
+          trap 'docker rm --force "$container"' EXIT
+          port=$(docker port "$container" 8080/tcp | sed 's/.*://')
+          expected=$(cat VERSION)
+          for attempt in {1..10}; do
+            health=$(curl --fail --silent "http://127.0.0.1:${port}/api/health" || true)
+            if [[ "$health" == *"\"version\":\"${expected}\""* ]]; then
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs "$container"
+          exit 1

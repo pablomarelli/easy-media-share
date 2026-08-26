@@ -1,6 +1,8 @@
 .DEFAULT_GOAL := help
 
-.PHONY: help setup dev dev-backend dev-frontend format format-check lint test build docker-build clean
+override VERSION := $(strip $(shell sh scripts/check-version.sh VERSION))
+
+.PHONY: help setup dev dev-backend dev-frontend format format-check check-version lint test build docker-build clean
 
 help:
 	@printf '%s\n' \
@@ -10,6 +12,7 @@ help:
 		'dev            Run Go and Vite development servers' \
 		'format         Format Go and frontend sources' \
 		'format-check   Check frontend formatting' \
+		'check-version  Validate the release calendar version' \
 		'lint           Run Go vet and TypeScript checks' \
 		'test           Run backend and frontend tests' \
 		'build          Build the frontend and Go binary' \
@@ -39,7 +42,10 @@ format:
 format-check:
 	cd frontend && npm run format:check
 
-lint:
+check-version:
+	@sh scripts/check-version.sh VERSION >/dev/null || { echo 'VERSION must contain one valid YYYY.MM.DD or YYYY.MM.DD.REVISION'; exit 1; }
+
+lint: check-version
 	cd backend && go vet ./...
 	cd frontend && npm run check
 
@@ -47,13 +53,13 @@ test:
 	cd backend && go test ./...
 	cd frontend && npm test
 
-build:
+build: check-version
 	cd frontend && npm run build
 	mkdir -p bin
-	cd backend && CGO_ENABLED=0 go build -trimpath -o ../bin/easy-media-share ./cmd/server
+	cd backend && CGO_ENABLED=0 go build -trimpath -ldflags="-X main.version=$(VERSION)" -o ../bin/easy-media-share ./cmd/server
 
-docker-build:
-	docker build --build-arg VERSION=local -t easy-media-share:local .
+docker-build: check-version
+	docker build -t easy-media-share:$(VERSION) .
 
 clean:
 	rm -rf bin frontend/dist frontend/coverage

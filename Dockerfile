@@ -8,12 +8,14 @@ COPY frontend/ ./
 RUN npm run build
 
 FROM golang:1.26-alpine AS backend-build
-ARG VERSION=dev
 WORKDIR /src/backend
+COPY VERSION /src/VERSION
+COPY scripts/check-version.sh /src/check-version.sh
 COPY backend/go.mod ./
 RUN go mod download
 COPY backend/ ./
-RUN CGO_ENABLED=0 go build \
+RUN VERSION="$(sh /src/check-version.sh /src/VERSION)" \
+    && CGO_ENABLED=0 go build \
     -trimpath \
     -ldflags="-s -w -X main.version=${VERSION}" \
     -o /out/easy-media-share \
