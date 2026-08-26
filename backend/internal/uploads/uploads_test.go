@@ -406,6 +406,39 @@ func TestShareCleanupQueuesPendingBatchWithoutTusArtifacts(t *testing.T) {
 	}
 }
 
+func TestShareCleanupAutomaticallyFinalizesExpiredShares(t *testing.T) {
+	db, service := testDatabaseAndUploadService(t, 1, 10)
+	lifecycle := shares.New(db, shares.Limits{MaxFileSize: 10, MaxBatchSize: 10, MaxFiles: 1})
+	expired, err := lifecycle.Create(context.Background(), 1, []shares.FileInput{{Name: "expired.txt", ContentType: "text/plain", SizeBytes: 1}})
+	if err != nil {
+		t.Fatalf("create expired share: %v", err)
+	}
+	expected := expired.ExpectedFiles[0]
+	if err := lifecycle.ReserveUpload(context.Background(), 1, expired.ID, expected.ID, "expired-attempt", expected.Name, expected.ContentType, expected.SizeBytes); err != nil {
+		t.Fatalf("reserve expired upload: %v", err)
+	}
+	if err := lifecycle.CompleteUpload(context.Background(), 1, expired.ID, expected.ID, shares.CompletedFile{
+		ID: "expired-file", AttemptID: "expired-attempt", StorageKey: "expired-storage",
+		Name: expected.Name, ContentType: expected.ContentType, SizeBytes: expected.SizeBytes,
+	}); err != nil {
+		t.Fatalf("complete expired upload: %v", err)
+	}
+	if _, err := db.Exec("UPDATE shares SET expires_at = ? WHERE id = ?", time.Now().Add(-24*time.Hour).Unix(), expired.ID); err != nil {
+		t.Fatalf("expire share: %v", err)
+	}
+
+	if err := service.CleanupShares(context.Background()); err != nil {
+		t.Fatalf("clean expired share: %v", err)
+	}
+	var remaining int
+	if err := db.QueryRow("SELECT COUNT(*) FROM shares WHERE id = ?", expired.ID).Scan(&remaining); err != nil {
+		t.Fatalf("count expired share: %v", err)
+	}
+	if remaining != 0 {
+		t.Fatalf("expired share remained after cleanup: %d", remaining)
+	}
+}
+
 func TestShareCleanupRejectsUnsafeStorageKeysAndRetainsJob(t *testing.T) {
 	root := t.TempDir()
 	db, err := database.Open(context.Background(), filepath.Join(root, "app.db"))

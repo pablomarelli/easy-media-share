@@ -91,7 +91,7 @@ Acceptance criteria:
 
 ## Stage 4: Public Sharing MVP
 
-Status: Planned
+Status: Complete
 
 ### Batch lifecycle
 

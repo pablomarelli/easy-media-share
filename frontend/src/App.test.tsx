@@ -870,6 +870,196 @@ describe("App", () => {
     );
     expect(shareLoads).toBe(2);
   });
+
+  it("removes automatically cleaned expired shares from the dashboard", async () => {
+    vi.useFakeTimers();
+    let shareLoads = 0;
+    let slowRequestAborted = false;
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = String(input);
+      if (url.endsWith("/api/shares")) {
+        shareLoads += 1;
+        if (shareLoads === 1) {
+          return Promise.resolve(
+            Response.json([
+              {
+                id: "expired-share",
+                status: "expired",
+                title: "Expired share",
+                expiresAt: Math.floor(Date.now() / 1000) - 24 * 60 * 60,
+                createdAt: 1,
+                expectedFiles: 1,
+                completedFiles: 1,
+              },
+            ]),
+          );
+        }
+        init?.signal?.addEventListener("abort", () => {
+          slowRequestAborted = true;
+        });
+        return new Promise((resolve) => {
+          window.setTimeout(() => resolve(Response.json([])), 6_000);
+        });
+      }
+      if (url.endsWith("/api/uploads/config")) {
+        return Promise.resolve(
+          Response.json({
+            maxFileSize: 10,
+            maxDropSize: 20,
+            maxFilesPerDrop: 2,
+            chunkSize: 5,
+          }),
+        );
+      }
+      return Promise.resolve(userResponse());
+    });
+
+    render(
+      <MemoryRouter>
+        <App />
+      </MemoryRouter>,
+    );
+
+    await vi.waitFor(() =>
+      expect(screen.getByText("Expired share")).toBeInTheDocument(),
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(5_000);
+    await vi.waitFor(() => expect(shareLoads).toBe(2));
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(screen.getByText("Expired share")).toBeInTheDocument();
+    expect(shareLoads).toBe(2);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.waitFor(() =>
+      expect(screen.queryByText("Expired share")).not.toBeInTheDocument(),
+    );
+    expect(shareLoads).toBe(2);
+    expect(slowRequestAborted).toBe(false);
+  });
+
+  it("refreshes owner shares at expiration and at the grace deadline", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-08-26T12:00:00Z"));
+    const expiresAt = Math.floor(Date.now() / 1000) + 10;
+    let shareLoads = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url.endsWith("/api/shares")) {
+        shareLoads += 1;
+        const shares =
+          shareLoads === 1
+            ? [
+                {
+                  id: "expiring-share",
+                  status: "active",
+                  title: "Expiring share",
+                  expiresAt,
+                  createdAt: 1,
+                  expectedFiles: 1,
+                  completedFiles: 1,
+                  publicPath: "/s/token",
+                },
+              ]
+            : shareLoads === 2
+              ? [
+                  {
+                    id: "expiring-share",
+                    status: "expired",
+                    title: "Expiring share",
+                    expiresAt,
+                    createdAt: 1,
+                    expectedFiles: 1,
+                    completedFiles: 1,
+                  },
+                ]
+              : [];
+        return Promise.resolve(Response.json(shares));
+      }
+      if (url.endsWith("/api/uploads/config")) {
+        return Promise.resolve(
+          Response.json({
+            maxFileSize: 10,
+            maxDropSize: 20,
+            maxFilesPerDrop: 2,
+            chunkSize: 5,
+          }),
+        );
+      }
+      return Promise.resolve(userResponse());
+    });
+
+    render(
+      <MemoryRouter>
+        <App />
+      </MemoryRouter>,
+    );
+
+    await vi.waitFor(() =>
+      expect(screen.getByText("Expiring share")).toBeInTheDocument(),
+    );
+    await vi.advanceTimersByTimeAsync(10_000);
+    await vi.waitFor(() => expect(shareLoads).toBe(2));
+    expect(screen.getByText("Expiring share")).toBeInTheDocument();
+
+    await vi.advanceTimersByTimeAsync(24 * 60 * 60 * 1000);
+    await vi.waitFor(() =>
+      expect(screen.queryByText("Expiring share")).not.toBeInTheDocument(),
+    );
+    expect(shareLoads).toBe(3);
+  });
+
+  it("bounds refreshes when the browser clock is ahead", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-08-26T12:00:00Z"));
+    let shareLoads = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url.endsWith("/api/shares")) {
+        shareLoads += 1;
+        return Promise.resolve(
+          Response.json([
+            {
+              id: "clock-skew-share",
+              status: "active",
+              title: "Clock skew share",
+              expiresAt: Math.floor(Date.now() / 1000) - 1,
+              createdAt: 1,
+              expectedFiles: 1,
+              completedFiles: 1,
+              publicPath: "/s/token",
+            },
+          ]),
+        );
+      }
+      if (url.endsWith("/api/uploads/config")) {
+        return Promise.resolve(
+          Response.json({
+            maxFileSize: 10,
+            maxDropSize: 20,
+            maxFilesPerDrop: 2,
+            chunkSize: 5,
+          }),
+        );
+      }
+      return Promise.resolve(userResponse());
+    });
+
+    render(
+      <MemoryRouter>
+        <App />
+      </MemoryRouter>,
+    );
+
+    await vi.waitFor(() =>
+      expect(screen.getByText("Clock skew share")).toBeInTheDocument(),
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    expect(shareLoads).toBe(1);
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(shareLoads).toBe(1);
+    await vi.advanceTimersByTimeAsync(1);
+    await vi.waitFor(() => expect(shareLoads).toBe(2));
+  });
 });
 
 function ownerShare(token: string) {

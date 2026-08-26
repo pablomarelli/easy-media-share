@@ -113,6 +113,7 @@ function OwnerApp() {
   );
   const [ownerSharesError, setOwnerSharesError] = useState(false);
   const [ownerSharesVersion, setOwnerSharesVersion] = useState(0);
+  const [ownerSharesLoadedVersion, setOwnerSharesLoadedVersion] = useState(-1);
   const [uppy, setUppy] = useState<Uppy<
     ShareUploadMeta,
     Record<string, never>
@@ -156,6 +157,7 @@ function OwnerApp() {
 
   useEffect(() => {
     const controller = new AbortController();
+    const version = ownerSharesVersion;
     setOwnerSharesError(false);
     getOwnerShares(controller.signal)
       .then(setOwnerShares)
@@ -163,20 +165,55 @@ function OwnerApp() {
         if (!(error instanceof DOMException && error.name === "AbortError")) {
           setOwnerSharesError(true);
         }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setOwnerSharesLoadedVersion(version);
       });
     return () => controller.abort();
   }, [ownerSharesVersion]);
 
   useEffect(() => {
-    if (!ownerShares?.some((share) => share.status === "cleanup_pending")) {
-      return;
-    }
-    const timer = window.setInterval(
-      () => setOwnerSharesVersion((version) => version + 1),
-      5_000,
+    if (!ownerShares || ownerSharesLoadedVersion !== ownerSharesVersion) return;
+    const now = Date.now();
+    const gracePeriod = 24 * 60 * 60 * 1000;
+    const cleanupMayBeRunning = ownerShares.some(
+      (share) =>
+        share.status === "cleanup_pending" ||
+        (share.status === "expired" &&
+          share.expiresAt !== null &&
+          share.expiresAt * 1000 + gracePeriod <= now),
     );
-    return () => window.clearInterval(timer);
-  }, [ownerShares]);
+    if (cleanupMayBeRunning) {
+      const timer = window.setTimeout(
+        () => setOwnerSharesVersion((version) => version + 1),
+        5_000,
+      );
+      return () => window.clearTimeout(timer);
+    }
+    const nextGraceDeadline = Math.min(
+      ...ownerShares
+        .filter(
+          (share) =>
+            (share.status === "active" ||
+              share.status === "revoked" ||
+              share.status === "expired") &&
+            share.expiresAt !== null &&
+            share.expiresAt * 1000 + gracePeriod > now,
+        )
+        .map((share) =>
+          share.status === "expired"
+            ? share.expiresAt! * 1000 + gracePeriod
+            : share.expiresAt! * 1000,
+        ),
+    );
+    if (!Number.isFinite(nextGraceDeadline)) return;
+    const delay = nextGraceDeadline - now;
+    const timer = window.setTimeout(
+      () => setOwnerSharesVersion((version) => version + 1),
+      Math.min(delay > 0 ? delay : 5_000, 2_147_483_647),
+    );
+    return () => window.clearTimeout(timer);
+  }, [ownerShares, ownerSharesLoadedVersion, ownerSharesVersion]);
 
   useEffect(() => {
     if (!uploadConfig || recoveryWorkerReady === null) return;

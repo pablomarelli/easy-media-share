@@ -15,11 +15,12 @@ import (
 )
 
 const (
-	StatusPending        = "pending"
-	StatusActive         = "active"
-	StatusRevoked        = "revoked"
-	StatusExpired        = "expired"
-	StatusCleanupPending = "cleanup_pending"
+	StatusPending         = "pending"
+	StatusActive          = "active"
+	StatusRevoked         = "revoked"
+	StatusExpired         = "expired"
+	StatusCleanupPending  = "cleanup_pending"
+	ExpirationGracePeriod = 24 * time.Hour
 )
 
 var (
@@ -591,7 +592,7 @@ func (service *Service) UpdateOwner(ctx context.Context, ownerID int64, shareID 
 		return OwnerShare{}, ErrConflict
 	}
 	wasExpired := (status == StatusActive || status == StatusRevoked) && expiresAt.Valid && expiresAt.Int64 <= now
-	if wasExpired && expiresAt.Int64 <= now-24*60*60 {
+	if wasExpired && expiresAt.Int64 <= now-int64(ExpirationGracePeriod/time.Second) {
 		return OwnerShare{}, ErrConflict
 	}
 	if update.Title != nil {
@@ -832,6 +833,65 @@ func (service *Service) QueueAbandonedPending(ctx context.Context, maxIdle time.
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, fmt.Errorf("commit abandoned pending cleanup: %w", err)
+	}
+	return len(shareIDs), nil
+}
+
+func (service *Service) QueueExpired(ctx context.Context, gracePeriod time.Duration) (int, error) {
+	if gracePeriod <= 0 {
+		return 0, ErrInvalid
+	}
+	now := service.now()
+	cutoff := now.Add(-gracePeriod).Unix()
+	tx, err := service.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("begin expired share cleanup: %w", err)
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `
+		WITH expired AS (
+			SELECT id FROM shares
+			WHERE status IN (?, ?) AND deleted_at IS NULL
+			  AND expires_at IS NOT NULL AND expires_at <= ?
+			ORDER BY expires_at, id
+			LIMIT 100
+		)
+		UPDATE shares
+		SET status = ?, deleted_at = ?, updated_at = ?
+		WHERE id IN (SELECT id FROM expired)
+		  AND status IN (?, ?) AND deleted_at IS NULL
+		  AND expires_at IS NOT NULL AND expires_at <= ?
+		RETURNING id
+	`, StatusActive, StatusRevoked, cutoff, StatusCleanupPending, now.Unix(), now.Unix(), StatusActive, StatusRevoked, cutoff)
+	if err != nil {
+		return 0, fmt.Errorf("mark expired shares for cleanup: %w", err)
+	}
+	var shareIDs []string
+	for rows.Next() {
+		var shareID string
+		if err := rows.Scan(&shareID); err != nil {
+			rows.Close()
+			return 0, fmt.Errorf("scan expired share: %w", err)
+		}
+		shareIDs = append(shareIDs, shareID)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, fmt.Errorf("mark expired shares for cleanup: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return 0, fmt.Errorf("close expired shares: %w", err)
+	}
+	for _, shareID := range shareIDs {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO share_cleanup_jobs (share_id, reason, requested_at, not_before)
+			VALUES (?, 'expired', ?, ?)
+		`, shareID, now.Unix(), now.Unix()); err != nil {
+			return 0, fmt.Errorf("queue expired share: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("commit expired share cleanup: %w", err)
 	}
 	return len(shareIDs), nil
 }

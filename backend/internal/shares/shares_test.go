@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -368,6 +369,83 @@ func TestShareCannotBeRestoredAfterGrace(t *testing.T) {
 	stolenTitle := "Stolen"
 	if _, err := service.UpdateOwner(context.Background(), 2, "grace-elapsed", shares.ShareUpdate{Title: &stolenTitle}); !errors.Is(err, shares.ErrNotFound) {
 		t.Fatalf("expected concealed ownership failure, got %v", err)
+	}
+}
+
+func TestExpiredSharesQueueForCleanupAtGraceDeadline(t *testing.T) {
+	db := openDatabase(t)
+	now := time.Date(2026, time.August, 26, 12, 0, 0, 0, time.UTC)
+	service := shares.New(db, shares.Limits{MaxFileSize: 10, MaxBatchSize: 20, MaxFiles: 2}, shares.WithClock(func() time.Time { return now }))
+	dueActive := createActiveShare(t, service, 1, "active.txt", "active-storage", 4)
+	dueRevoked := createActiveShare(t, service, 1, "revoked.txt", "revoked-storage", 4)
+	withinGrace := createActiveShare(t, service, 1, "restorable.txt", "restorable-storage", 4)
+	noExpiration := createActiveShare(t, service, 1, "retained.txt", "retained-storage", 4)
+	pending, err := service.Create(context.Background(), 1, []shares.FileInput{{Name: "pending.txt", SizeBytes: 1}})
+	if err != nil {
+		t.Fatalf("create pending share: %v", err)
+	}
+	if _, err := db.Exec(`
+		UPDATE shares SET expires_at = CASE id
+			WHEN ? THEN ? WHEN ? THEN ? WHEN ? THEN ? WHEN ? THEN NULL WHEN ? THEN ? END,
+			status = CASE WHEN id = ? THEN ? ELSE status END
+		WHERE id IN (?, ?, ?, ?, ?)
+	`,
+		dueActive.ID, now.Add(-24*time.Hour).Unix(),
+		dueRevoked.ID, now.Add(-25*time.Hour).Unix(),
+		withinGrace.ID, now.Add(-24*time.Hour+time.Second).Unix(),
+		noExpiration.ID,
+		pending.ID, now.Add(-48*time.Hour).Unix(),
+		dueRevoked.ID, shares.StatusRevoked,
+		dueActive.ID, dueRevoked.ID, withinGrace.ID, noExpiration.ID, pending.ID,
+	); err != nil {
+		t.Fatalf("age shares: %v", err)
+	}
+
+	queued, err := service.QueueExpired(context.Background(), 24*time.Hour)
+	if err != nil || queued != 2 {
+		t.Fatalf("queue expired shares: %d, %v", queued, err)
+	}
+	for _, shareID := range []string{dueActive.ID, dueRevoked.ID} {
+		owner, err := service.GetOwner(context.Background(), 1, shareID)
+		if err != nil || owner.Status != shares.StatusCleanupPending {
+			t.Fatalf("unexpected queued owner %s: %#v, %v", shareID, owner, err)
+		}
+		var reason string
+		if err := db.QueryRow("SELECT reason FROM share_cleanup_jobs WHERE share_id = ?", shareID).Scan(&reason); err != nil || reason != "expired" {
+			t.Fatalf("unexpected cleanup reason for %s: %q, %v", shareID, reason, err)
+		}
+	}
+	for _, shareID := range []string{withinGrace.ID, noExpiration.ID, pending.ID} {
+		var status string
+		if err := db.QueryRow("SELECT status FROM shares WHERE id = ?", shareID).Scan(&status); err != nil || status == shares.StatusCleanupPending {
+			t.Fatalf("share %s queued before eligible: %q, %v", shareID, status, err)
+		}
+	}
+	if queued, err := service.QueueExpired(context.Background(), 24*time.Hour); err != nil || queued != 0 {
+		t.Fatalf("repeat expired queue: %d, %v", queued, err)
+	}
+}
+
+func TestExpiredShareQueueIsBounded(t *testing.T) {
+	db := openDatabase(t)
+	now := time.Date(2026, time.August, 26, 12, 0, 0, 0, time.UTC)
+	service := shares.New(db, shares.Limits{}, shares.WithClock(func() time.Time { return now }))
+	for index := range 101 {
+		if _, err := db.Exec(`
+			INSERT INTO shares (id, owner_id, public_token, title, status, expires_at)
+			VALUES (?, 1, ?, 'Expired', ?, ?)
+		`, fmt.Sprintf("expired-%03d", index), fmt.Sprintf("token-%03d", index), shares.StatusActive, now.Add(-24*time.Hour).Unix()); err != nil {
+			t.Fatalf("insert expired share %d: %v", index, err)
+		}
+	}
+
+	queued, err := service.QueueExpired(context.Background(), 24*time.Hour)
+	if err != nil || queued != 100 {
+		t.Fatalf("queue first expired page: %d, %v", queued, err)
+	}
+	queued, err = service.QueueExpired(context.Background(), 24*time.Hour)
+	if err != nil || queued != 1 {
+		t.Fatalf("queue second expired page: %d, %v", queued, err)
 	}
 }
 

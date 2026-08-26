@@ -262,6 +262,9 @@ func (service *Service) CleanupShares(ctx context.Context) error {
 	if _, err := service.shares.QueueAbandonedPending(ctx, service.abandonedAge); err != nil {
 		return err
 	}
+	if _, err := service.shares.QueueExpired(ctx, shares.ExpirationGracePeriod); err != nil {
+		return err
+	}
 	now := time.Now()
 	jobs, err := service.shares.DueCleanupJobs(ctx, now)
 	if err != nil {
