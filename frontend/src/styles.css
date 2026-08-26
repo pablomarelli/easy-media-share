@@ -277,6 +277,35 @@ h1 {
   font-weight: 700;
 }
 
+.upload-restore-actions {
+  margin-top: 1rem;
+  padding: 1rem;
+  border: 1px solid rgba(154, 51, 43, 0.45);
+  color: #9a332b;
+}
+
+.upload-restore-actions p,
+.upload-restore-status {
+  margin: 0;
+}
+
+.upload-restore-actions button {
+  margin-top: 0.75rem;
+  padding: 0.65rem 0.85rem;
+  color: inherit;
+  background: transparent;
+  border: 1px solid currentcolor;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.upload-restore-status {
+  margin-top: 1rem;
+  color: #4d6279;
+  font-weight: 700;
+}
+
 .public-topbar {
   grid-template-columns: 1fr;
 }

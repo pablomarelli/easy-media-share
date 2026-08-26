@@ -9,6 +9,7 @@ import {
 } from "react-router";
 import Uppy from "@uppy/core";
 import Dashboard from "@uppy/react/dashboard";
+import GoldenRetriever from "@uppy/golden-retriever";
 import Tus from "@uppy/tus";
 import "@uppy/core/css/style.min.css";
 import "@uppy/dashboard/css/style.min.css";
@@ -38,6 +39,7 @@ import {
   installBatchCancellationHandlers,
   prepareShareUpload,
   publishedShareFor,
+  restoredShareFor,
   type ShareUploadMeta,
 } from "./shareUpload";
 
@@ -49,6 +51,56 @@ export function App() {
     return <PublicApp />;
   }
   return <OwnerApp />;
+}
+
+export async function prepareRecoveryServiceWorker(): Promise<boolean> {
+  if (!("serviceWorker" in navigator)) return false;
+  const expectedURL = new URL("/sw.js", window.location.href).href;
+  const controlsPage = () =>
+    navigator.serviceWorker.controller?.scriptURL === expectedURL;
+
+  try {
+    if (controlsPage()) return true;
+    await navigator.serviceWorker.register("/sw.js", { type: "module" });
+    if (controlsPage()) return true;
+    const workerActivated = await new Promise<boolean>((resolve) => {
+      const timeout = window.setTimeout(() => resolve(false), 3_000);
+      void navigator.serviceWorker.ready.then(
+        () => {
+          window.clearTimeout(timeout);
+          resolve(true);
+        },
+        () => {
+          window.clearTimeout(timeout);
+          resolve(false);
+        },
+      );
+    });
+    if (!workerActivated) return false;
+    if (controlsPage()) return true;
+
+    return await new Promise<boolean>((resolve) => {
+      const finish = (ready: boolean) => {
+        window.clearTimeout(timeout);
+        navigator.serviceWorker.removeEventListener(
+          "controllerchange",
+          onControllerChange,
+        );
+        resolve(ready);
+      };
+      const onControllerChange = () => {
+        if (controlsPage()) finish(true);
+      };
+      const timeout = window.setTimeout(() => finish(false), 3_000);
+      navigator.serviceWorker.addEventListener(
+        "controllerchange",
+        onControllerChange,
+      );
+      if (controlsPage()) finish(true);
+    });
+  } catch {
+    return false;
+  }
 }
 
 function OwnerApp() {
@@ -65,6 +117,20 @@ function OwnerApp() {
     ShareUploadMeta,
     Record<string, never>
   > | null>(null);
+  const [recoveryWorkerReady, setRecoveryWorkerReady] = useState<
+    boolean | null
+  >(import.meta.env.PROD ? null : false);
+
+  useEffect(() => {
+    if (!import.meta.env.PROD) return;
+    let disposed = false;
+    prepareRecoveryServiceWorker().then((ready) => {
+      if (!disposed) setRecoveryWorkerReady(ready);
+    });
+    return () => {
+      disposed = true;
+    };
+  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -113,25 +179,39 @@ function OwnerApp() {
   }, [ownerShares]);
 
   useEffect(() => {
-    if (!uploadConfig) return;
+    if (!uploadConfig || recoveryWorkerReady === null) return;
     const instance = new Uppy<ShareUploadMeta, Record<string, never>>({
+      id: "easy-media-share-upload",
       autoProceed: false,
       allowMultipleUploadBatches: false,
+      onBeforeFileAdded: (file, files) => {
+        const recovering = Object.values(files).some(
+          (candidate) => candidate.isRestored,
+        );
+        return !recovering || files[file.id]?.isGhost === true;
+      },
       restrictions: {
         maxFileSize: uploadConfig.maxFileSize,
         maxTotalFileSize: uploadConfig.maxDropSize,
         maxNumberOfFiles: uploadConfig.maxFilesPerDrop,
       },
-    }).use(Tus, {
-      endpoint: "/api/uploads/",
-      chunkSize: uploadConfig.chunkSize,
-      retryDelays: [0, 1000, 3000, 5000, 10000],
-    });
+    })
+      .use(Tus, {
+        endpoint: "/api/uploads/",
+        chunkSize: uploadConfig.chunkSize,
+        retryDelays: [0, 1000, 3000, 5000, 10000],
+      })
+      .use(GoldenRetriever, {
+        // Backend validation remains authoritative at 24 hours; keep immutable
+        // IndexedDB blobs longer so activity can extend a pending batch.
+        expires: 30 * 24 * 60 * 60 * 1000,
+        serviceWorker: recoveryWorkerReady,
+      });
     setUppy(instance);
     return () => {
       destroyShareUppy(instance);
     };
-  }, [uploadConfig]);
+  }, [uploadConfig, recoveryWorkerReady]);
 
   return (
     <div className="app-shell">
@@ -902,13 +982,19 @@ function UploadArea({
   const [canceling, setCanceling] = useState(false);
   const [cancelError, setCancelError] = useState(false);
   const [cancelQueued, setCancelQueued] = useState(false);
+  const [restorationStatus, setRestorationStatus] = useState<
+    "idle" | "checking" | "needs_files" | "resuming" | "error" | "discarded"
+  >("idle");
   const notifySharePublished = useEffectEvent(onSharePublished);
   const activeShareID = useRef<string | null>(null);
   const preparing = useRef(false);
   const cancellationRequested = useRef(false);
   const cancellationInFlight = useRef<Promise<void> | null>(null);
+  const restorationInFlight = useRef<Promise<void> | null>(null);
   const retryCancellation = useRef<() => void>(() => undefined);
+  const retryRestoration = useRef<() => void>(() => undefined);
   useEffect(() => {
+    let disposed = false;
     const cancelCurrentShare = () => {
       const shareID = activeShareID.current;
       if (!shareID) return Promise.resolve();
@@ -922,6 +1008,7 @@ function UploadArea({
             activeShareID.current = null;
             setPendingShareID(null);
             setBatchStarted(false);
+            setRestorationStatus("idle");
           }
           setPublished(null);
           setCancelQueued(true);
@@ -937,11 +1024,56 @@ function UploadArea({
       cancellationInFlight.current = cancellation;
       return cancellation;
     };
+    const restoreCurrentBatch = () => {
+      if (restorationInFlight.current) return restorationInFlight.current;
+      setRestorationStatus("checking");
+      const restoration = restoredShareFor(uppy)
+        .then((restored) => {
+          if (disposed) return;
+          if (!restored) {
+            uppy.clear();
+            setRestorationStatus("discarded");
+            return;
+          }
+          const { share, hasGhostFiles } = restored;
+          if (share.status === "active") {
+            setPublished(share);
+            uppy.clear();
+            setRestorationStatus("idle");
+            notifySharePublished();
+            return;
+          }
+          activeShareID.current = share.id;
+          cancellationRequested.current = false;
+          setPendingShareID(share.id);
+          setBatchStarted(true);
+          setRestorationStatus(hasGhostFiles ? "needs_files" : "resuming");
+          if (!hasGhostFiles) {
+            queueMicrotask(() => {
+              if (!disposed && activeShareID.current === share.id) {
+                uppy.emit("restore-confirmed");
+              }
+            });
+          }
+        })
+        .catch(() => {
+          if (disposed) return;
+          setRestorationStatus("error");
+        })
+        .finally(() => {
+          if (restorationInFlight.current === restoration) {
+            restorationInFlight.current = null;
+          }
+        });
+      restorationInFlight.current = restoration;
+      return restoration;
+    };
     const prepare = async (fileIDs: string[]) => {
       setPublished(null);
       setPublishError(false);
       setCancelError(false);
       setCancelQueued(false);
+      setRestorationStatus("idle");
       setBatchStarted(true);
       preparing.current = true;
       cancellationRequested.current = false;
@@ -991,6 +1123,7 @@ function UploadArea({
             activeShareID.current = null;
             setPendingShareID(null);
             setBatchStarted(false);
+            setRestorationStatus("idle");
             uppy.clear();
             notifySharePublished();
           }
@@ -1011,7 +1144,12 @@ function UploadArea({
       }
       void cancelCurrentShare();
     };
+    const onRestored = () => void restoreCurrentBatch();
+    const onRestoreConfirmed = () => {
+      if (activeShareID.current) setRestorationStatus("resuming");
+    };
     retryCancellation.current = requestCancellation;
+    retryRestoration.current = () => void restoreCurrentBatch();
     const detachCancellationHandlers = installBatchCancellationHandlers(
       uppy,
       () =>
@@ -1021,11 +1159,21 @@ function UploadArea({
     );
     uppy.addPreProcessor(prepare);
     uppy.on("complete", onComplete);
+    uppy.on("restored", onRestored);
+    uppy.on("restore-confirmed", onRestoreConfirmed);
+    if (uppy.getState().recoveredState) {
+      void restoreCurrentBatch();
+    }
     return () => {
+      disposed = true;
+      restorationInFlight.current = null;
       uppy.removePreProcessor(prepare);
       uppy.off("complete", onComplete);
+      uppy.off("restored", onRestored);
+      uppy.off("restore-confirmed", onRestoreConfirmed);
       detachCancellationHandlers();
       retryCancellation.current = () => undefined;
+      retryRestoration.current = () => undefined;
     };
   }, [uppy]);
 
@@ -1057,11 +1205,32 @@ function UploadArea({
         confirmCancellation();
       }}
     >
-      {canceling || cancelError ? (
+      {canceling || cancelError || restorationStatus === "checking" ? (
         <div className="upload-loading" role="status">
-          {canceling
-            ? "Canceling this upload batch..."
-            : "Resolve the previous batch cancellation before starting another upload."}
+          {restorationStatus === "checking"
+            ? "Checking an interrupted upload batch..."
+            : canceling
+              ? "Canceling this upload batch..."
+              : "Resolve the previous batch cancellation before starting another upload."}
+        </div>
+      ) : restorationStatus === "error" ? (
+        <div className="upload-restore-actions">
+          <p role="alert">
+            The interrupted batch could not be checked. Its browser data has
+            been kept.
+          </p>
+          <button type="button" onClick={() => retryRestoration.current()}>
+            Retry restoration
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              uppy.clear();
+              setRestorationStatus("discarded");
+            }}
+          >
+            Discard browser data
+          </button>
         </div>
       ) : (
         <Dashboard
@@ -1072,6 +1241,24 @@ function UploadArea({
           hideCancelButton={true}
           note={`Up to ${config.maxFilesPerDrop} files per drop. Transfers can be paused and resumed; removing a file after upload starts cancels the batch.`}
         />
+      )}
+      {restorationStatus === "needs_files" && (
+        <p className="upload-restore-status" role="status">
+          This interrupted batch is valid, but some local files could not be
+          recovered. Reselect the requested files to resume from their saved
+          offsets.
+        </p>
+      )}
+      {restorationStatus === "resuming" && (
+        <p className="upload-restore-status" role="status">
+          Interrupted batch restored. Uploading from the last saved offsets.
+        </p>
+      )}
+      {restorationStatus === "discarded" && (
+        <p className="upload-restore-status" role="status">
+          Stale browser upload data was discarded because it no longer matched a
+          private share.
+        </p>
       )}
       {pendingShareID && (
         <div className="upload-cancel-actions">

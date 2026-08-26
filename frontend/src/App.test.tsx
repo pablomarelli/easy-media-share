@@ -1,17 +1,51 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import Uppy from "@uppy/core";
 import { StrictMode } from "react";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { App } from "./App";
+import { App, prepareRecoveryServiceWorker } from "./App";
+import type { ShareUploadMeta } from "./shareUpload";
 
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
   vi.restoreAllMocks();
+  localStorage.clear();
   vi.unstubAllGlobals();
 });
 
 describe("App", () => {
+  it("waits for the recovery service worker to control the page", async () => {
+    let controllerChanged: () => void = () => undefined;
+    const serviceWorker = {
+      controller: null as { scriptURL: string } | null,
+      ready: Promise.resolve({}),
+      register: vi.fn().mockResolvedValue({}),
+      addEventListener: vi.fn((event: string, listener: () => void) => {
+        if (event === "controllerchange") controllerChanged = listener;
+      }),
+      removeEventListener: vi.fn(),
+    };
+    vi.stubGlobal("navigator", { serviceWorker });
+
+    const ready = prepareRecoveryServiceWorker();
+    await vi.waitFor(() =>
+      expect(serviceWorker.addEventListener).toHaveBeenCalledWith(
+        "controllerchange",
+        expect.any(Function),
+      ),
+    );
+    serviceWorker.controller = {
+      scriptURL: new URL("/sw.js", window.location.href).href,
+    };
+    controllerChanged();
+
+    await expect(ready).resolves.toBe(true);
+    expect(serviceWorker.register).toHaveBeenCalledWith("/sw.js", {
+      type: "module",
+    });
+  });
+
   it("renders the dashboard and reports a healthy server", async () => {
     mockAPI();
 
@@ -66,9 +100,11 @@ describe("App", () => {
   it("keeps the upload workspace mounted across owner routes", async () => {
     mockAPI();
     render(
-      <MemoryRouter>
-        <App />
-      </MemoryRouter>,
+      <StrictMode>
+        <MemoryRouter>
+          <App />
+        </MemoryRouter>
+      </StrictMode>,
     );
 
     const uploadArea = await screen.findByLabelText("Upload files");
@@ -83,6 +119,107 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("link", { name: "Dashboard" }));
     expect(screen.getByLabelText("Upload files")).toBe(uploadArea);
     expect(uploadArea).toBeVisible();
+  });
+
+  it("validates an interrupted browser batch before offering recovery", async () => {
+    storeInterruptedUpload();
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url.endsWith("/api/shares/share-1")) {
+        return Promise.resolve(
+          Response.json({
+            id: "share-1",
+            status: "pending",
+            title: "Shared files",
+            message: "",
+            expiresAt: null,
+            files: [
+              {
+                id: "expected-1",
+                position: 0,
+                name: "resume.txt",
+                contentType: "text/plain",
+                sizeBytes: 6,
+              },
+            ],
+            completedFiles: 0,
+          }),
+        );
+      }
+      if (url.endsWith("/api/uploads/config")) {
+        return Promise.resolve(
+          Response.json({
+            maxFileSize: 1024,
+            maxDropSize: 2048,
+            maxFilesPerDrop: 2,
+            chunkSize: 512,
+          }),
+        );
+      }
+      if (url.endsWith("/api/shares")) {
+        return Promise.resolve(Response.json([]));
+      }
+      return Promise.resolve(userResponse());
+    });
+
+    render(
+      <StrictMode>
+        <MemoryRouter>
+          <App />
+        </MemoryRouter>
+      </StrictMode>,
+    );
+
+    expect(
+      await screen.findByText(/some local files could not be recovered/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Cancel upload batch" }),
+    ).toBeInTheDocument();
+    expect(fetch).toHaveBeenCalledWith("/api/shares/share-1", {
+      signal: undefined,
+      headers: { Accept: "application/json" },
+    });
+  });
+
+  it("keeps interrupted data when ownership cannot be distinguished", async () => {
+    storeInterruptedUpload();
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url.endsWith("/api/shares/share-1")) {
+        return Promise.resolve(new Response(null, { status: 404 }));
+      }
+      if (url.endsWith("/api/uploads/config")) {
+        return Promise.resolve(
+          Response.json({
+            maxFileSize: 1024,
+            maxDropSize: 2048,
+            maxFilesPerDrop: 2,
+            chunkSize: 512,
+          }),
+        );
+      }
+      if (url.endsWith("/api/shares")) {
+        return Promise.resolve(Response.json([]));
+      }
+      return Promise.resolve(userResponse());
+    });
+
+    render(
+      <MemoryRouter>
+        <App />
+      </MemoryRouter>,
+    );
+
+    expect(
+      await screen.findByText(/browser data has been kept/i),
+    ).toBeInTheDocument();
+    expect(
+      localStorage.getItem("uppyState:easy-media-share-upload"),
+    ).not.toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Discard browser data" }),
+    ).toBeInTheDocument();
   });
 
   it("keeps uploads available when the share list fails", async () => {
@@ -818,4 +955,33 @@ function mockAPI() {
     }
     return Promise.resolve(userResponse());
   });
+}
+
+function storeInterruptedUpload() {
+  const uppy = new Uppy<ShareUploadMeta, Record<string, never>>({
+    id: "easy-media-share-upload",
+  });
+  const fileID = uppy.addFile({
+    name: "resume.txt",
+    type: "text/plain",
+    data: new Blob(["resume"]),
+    meta: {
+      shareId: "share-1",
+      expectedFileId: "expected-1",
+      uploadAttemptId: "attempt-1",
+    },
+  });
+  const { data: _data, ...file } = uppy.getFile(fileID);
+  localStorage.setItem(
+    "uppyState:easy-media-share-upload",
+    JSON.stringify({
+      expires: Date.now() + 60_000,
+      metadata: {
+        currentUploads: {},
+        files: { [fileID]: file },
+        pluginData: {},
+      },
+    }),
+  );
+  uppy.destroy();
 }

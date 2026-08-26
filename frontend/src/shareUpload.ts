@@ -1,4 +1,5 @@
 import Uppy from "@uppy/core";
+import { defaultOptions as tusDefaults } from "tus-js-client";
 import {
   APIError,
   createShare,
@@ -15,6 +16,11 @@ export type ShareUploadMeta = {
   [key: string]: unknown;
 };
 
+export type RestoredShare = {
+  share: OwnerShare;
+  hasGhostFiles: boolean;
+};
+
 type ShareUppy = Uppy<ShareUploadMeta, Record<string, never>>;
 type CreateShare = (files: ShareFileInput[]) => Promise<OwnerShare>;
 type LoadShare = (id: string) => Promise<OwnerShare>;
@@ -23,6 +29,14 @@ const destroyingUppyInstances = new WeakSet<ShareUppy>();
 
 export function destroyShareUppy(uppy: ShareUppy): void {
   destroyingUppyInstances.add(uppy);
+  const recovery = uppy.getPlugin("GoldenRetriever");
+  if (recovery) uppy.removePlugin(recovery);
+  const tus = uppy.getPlugin("Tus");
+  if (tus) {
+    tus.requests.pause();
+    uppy.getFiles().forEach((file) => tus.resetUploaderReferences(file.id));
+    uppy.removePlugin(tus);
+  }
   uppy.destroy();
 }
 
@@ -64,6 +78,7 @@ export async function prepareShareUpload(
         file.meta.shareId === existingShareID && file.meta.expectedFileId,
     )
   ) {
+    files.forEach((file) => configureTusURLStorage(uppy, file.id));
     return existingShareID;
   }
 
@@ -91,6 +106,7 @@ export async function prepareShareUpload(
       expectedFileId: expected.id,
       uploadAttemptId: createAttemptID(),
     });
+    configureTusURLStorage(uppy, file.id);
   });
   return pending.id;
 }
@@ -116,6 +132,78 @@ export async function publishedShareFor(
   }
   const share = await load(shareID);
   return share.status === "active" && share.publicPath ? share : null;
+}
+
+export async function restoredShareFor(
+  uppy: ShareUppy,
+  load: LoadShare = getShare,
+): Promise<RestoredShare | null> {
+  const files = uppy.getFiles();
+  const shareIDs = new Set(
+    files
+      .map((file) => file.meta.shareId)
+      .filter((id) => typeof id === "string"),
+  );
+  if (files.length === 0 || shareIDs.size !== 1) return null;
+
+  const shareID = [...shareIDs][0];
+  if (!shareID || files.some((file) => file.meta.shareId !== shareID)) {
+    return null;
+  }
+  const share = await load(shareID);
+  if (share.status !== "pending" && share.status !== "active") return null;
+  if (share.files.length !== files.length) return null;
+
+  const expectedByID = new Map(share.files.map((file) => [file.id, file]));
+  const matched = new Set<string>();
+  for (const file of files) {
+    const expectedID = file.meta.expectedFileId;
+    const expected =
+      typeof expectedID === "string" ? expectedByID.get(expectedID) : undefined;
+    if (
+      !expected ||
+      matched.has(expected.id) ||
+      typeof file.meta.uploadAttemptId !== "string" ||
+      file.name !== expected.name ||
+      (file.type || "application/octet-stream") !== expected.contentType ||
+      file.size !== expected.sizeBytes
+    ) {
+      return null;
+    }
+    matched.add(expected.id);
+    configureTusURLStorage(uppy, file.id);
+  }
+
+  return {
+    share,
+    hasGhostFiles: files.some(
+      (file) => file.isGhost && !file.progress.uploadComplete,
+    ),
+  };
+}
+
+function configureTusURLStorage(uppy: ShareUppy, fileID: string) {
+  const file = uppy.getFile(fileID);
+  if (!file) return;
+  const shareID = file.meta.shareId;
+  const expectedFileID = file.meta.expectedFileId;
+  const attemptID = file.meta.uploadAttemptId;
+  if (!shareID || !expectedFileID || !attemptID) return;
+
+  const fingerprint = `easy-media-share:${shareID}:${expectedFileID}:${attemptID}`;
+  const storage = tusDefaults.urlStorage;
+  uppy.setFileState(fileID, {
+    tus: {
+      ...file.tus,
+      urlStorage: {
+        findAllUploads: () => storage.findUploadsByFingerprint(fingerprint),
+        findUploadsByFingerprint: () =>
+          storage.findUploadsByFingerprint(fingerprint),
+        addUpload: (_ignored, upload) => storage.addUpload(fingerprint, upload),
+        removeUpload: (key) => storage.removeUpload(key),
+      },
+    },
+  });
 }
 
 export async function cancelShareUpload(
