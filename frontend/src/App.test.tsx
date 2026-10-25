@@ -1088,6 +1088,7 @@ function userResponse(): Response {
 }
 
 function mockAPI() {
+  const now = Math.floor(Date.now() / 1000);
   vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
     const url = String(input);
     if (url.endsWith("/api/uploads/config")) {
@@ -1107,7 +1108,7 @@ function mockAPI() {
             id: "active-share",
             status: "active",
             title: "Summer trip",
-            expiresAt: 1787788800,
+            expiresAt: now + 3600,
             createdAt: 1787184000,
             expectedFiles: 2,
             completedFiles: 2,
@@ -1117,7 +1118,7 @@ function mockAPI() {
             id: "expired-share",
             status: "expired",
             title: "Old files",
-            expiresAt: 1786579200,
+            expiresAt: now - 3600,
             createdAt: 1785974400,
             expectedFiles: 1,
             completedFiles: 1,
@@ -1126,7 +1127,7 @@ function mockAPI() {
             id: "revoked-share",
             status: "revoked",
             title: "Paused share",
-            expiresAt: 1787788800,
+            expiresAt: now + 3600,
             createdAt: 1785974401,
             expectedFiles: 1,
             completedFiles: 1,
