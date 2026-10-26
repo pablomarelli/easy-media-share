@@ -294,6 +294,67 @@ describe("App", () => {
       "/api/public/shares/public-token",
       expect.anything(),
     );
+    fireEvent.click(screen.getByRole("button", { name: "Preview photo.jpg" }));
+    expect(screen.getByRole("img", { name: "photo.jpg" })).toHaveAttribute(
+      "src",
+      "/api/public/shares/public-token/files/file-1?preview=1",
+    );
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("previews revoked shares privately from the owner dashboard", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url.endsWith("/api/shares/share-1")) {
+        return Promise.resolve(
+          Response.json({
+            id: "share-1",
+            status: "revoked",
+            title: "Private preview",
+            message: "",
+            expiresAt: null,
+            completedFiles: 1,
+            files: [
+              {
+                id: "expected-photo",
+                position: 0,
+                name: "photo.png",
+                contentType: "image/png",
+                sizeBytes: 1024,
+              },
+            ],
+          }),
+        );
+      }
+      if (url.endsWith("/api/shares"))
+        return Promise.resolve(Response.json([]));
+      if (url.endsWith("/api/uploads/config"))
+        return Promise.resolve(
+          Response.json({
+            maxFileSize: 1024,
+            maxDropSize: 2048,
+            maxFilesPerDrop: 2,
+            chunkSize: 512,
+          }),
+        );
+      return Promise.resolve(userResponse());
+    });
+    render(
+      <MemoryRouter initialEntries={["/shares/share-1"]}>
+        <App />
+      </MemoryRouter>,
+    );
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Preview photo.png" }),
+    );
+    expect(screen.getByRole("img", { name: "photo.png" })).toHaveAttribute(
+      "src",
+      "/api/shares/share-1/files/expected-photo?preview=1",
+    );
+    expect(screen.getByRole("link", { name: "photo.png" })).toHaveAttribute(
+      "href",
+      "/api/shares/share-1/files/expected-photo",
+    );
   });
 
   it("edits and restores an expired share", async () => {

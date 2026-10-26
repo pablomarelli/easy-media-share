@@ -52,6 +52,7 @@ func TestDownloadConcurrencyIsPerClientAndReleasesOnFailures(t *testing.T) {
 
 	fileWriter, fileDone := startBlockedDownload(t, handler, fileURL, "192.0.2.1")
 	assertDownloadLimited(t, serveDownload(handler, http.MethodGet, fileURL, "192.0.2.1"))
+	assertDownloadLimited(t, serveDownload(handler, http.MethodGet, fileURL+"?preview=1", "192.0.2.1"))
 	if response := serveDownload(handler, http.MethodHead, fileURL, "192.0.2.1"); response.Code != http.StatusOK {
 		t.Fatalf("HEAD consumed file capacity: %d", response.Code)
 	}

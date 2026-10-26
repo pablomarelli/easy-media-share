@@ -340,7 +340,7 @@ h1 {
   background: var(--orange);
 }
 
-.public-file-list {
+.shared-file-list {
   display: grid;
   gap: 0;
   margin: 4rem 0 0;
@@ -349,32 +349,132 @@ h1 {
   list-style: none;
 }
 
-.public-file-list li {
+.shared-file-list li {
   padding: 1.25rem 0;
   border-bottom: 1px solid var(--line);
 }
 
-.public-file-list a {
+.shared-file-list a {
   display: block;
   text-decoration: none;
 }
 
-.public-file-list a:hover strong,
-.public-file-list a:focus-visible strong {
+.shared-file-list a:hover strong,
+.shared-file-list a:focus-visible strong {
   color: var(--orange);
 }
 
-.public-file-list strong,
-.public-file-list span {
+.shared-file-list strong {
   display: block;
 }
 
-.public-file-list span {
+.shared-file-info p,
+.file-preview-note {
   margin-top: 0.35rem;
-  color: #647177;
+  color: #4c595f;
   font:
     0.75rem/1.4 "Space Mono",
     monospace;
+}
+
+.shared-file-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.shared-file-info {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.file-download-label {
+  display: inline-block;
+  margin-top: 0.4rem;
+  font-size: 0.875rem;
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+
+.file-preview-toggle {
+  flex: none;
+  min-height: 44px;
+  padding: 0.65rem 1rem;
+  border: 1px solid var(--ink);
+  border-radius: 999px;
+  color: var(--ink);
+  background: transparent;
+  font: inherit;
+  cursor: pointer;
+}
+
+.file-preview-toggle:hover,
+.file-preview-toggle[aria-expanded="true"] {
+  color: var(--paper);
+  background: var(--ink);
+}
+
+.file-preview-toggle:focus-visible,
+.shared-file-list a:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 4px;
+}
+
+.file-preview {
+  margin-top: 1.5rem;
+}
+
+.file-preview img,
+.file-preview video {
+  display: block;
+  max-width: 100%;
+  max-height: 65vh;
+  margin-inline: auto;
+  object-fit: contain;
+}
+
+.file-preview audio {
+  display: block;
+  width: 100%;
+}
+
+.pdf-preview canvas {
+  display: block;
+  width: 100%;
+  height: auto;
+  border: 1px solid var(--line);
+  background: white;
+}
+
+.pdf-preview-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-top: 1rem;
+}
+
+.pdf-preview-controls button {
+  min-height: 44px;
+  padding: 0.5rem 0.75rem;
+  color: var(--ink);
+  background: transparent;
+  border: 1px solid var(--ink);
+  border-radius: 999px;
+  font: inherit;
+  cursor: pointer;
+}
+
+.pdf-preview-controls button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.pdf-preview-controls button:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 4px;
 }
 
 .status-grid {
@@ -715,8 +815,8 @@ h1 {
   border-top: 1px solid var(--line);
 }
 
-.share-detail-files ul {
-  padding-left: 1.2rem;
+.share-detail-files .shared-file-list {
+  margin-top: 1.5rem;
 }
 
 .status-grid article {

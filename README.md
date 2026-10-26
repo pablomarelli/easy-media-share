@@ -76,6 +76,19 @@ Development auth refuses to start unless `ALLOW_INSECURE_DEV_AUTH=true` is also 
 Only list application-facing proxies in `TRUSTED_PROXY_CIDRS`. Forwarded addresses from any other
 peer are ignored; with no trusted proxies configured, limits use the direct TCP peer address.
 
+## File previews
+
+Recipients can expand previews on public share pages, and owners can preview completed shares
+from their dashboard's share detail page. Images, browser-supported audio/video, and PDFs are
+supported; other formats remain download-only. Previews load on demand, and closing one releases
+its player or PDF document. PDF pages are rendered locally with PDF.js, not embedded as active
+uploaded documents. Files are never sent to an external preview service.
+
+The server checks file signatures before allowing inline delivery. HTML, SVG, and unknown
+formats cannot be previewed. Preview streams use the existing download concurrency limits and
+support byte ranges. Public previews obey link revocation, rotation, deletion, and expiration;
+authenticated owners can still inspect revoked or expired files until cleanup removes them.
+
 ## Verification
 
 ```bash

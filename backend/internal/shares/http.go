@@ -63,6 +63,8 @@ func (handler *Handler) ServeHTTP(response http.ResponseWriter, request *http.Re
 		handler.create(response, request)
 	case request.Method == http.MethodGet && request.URL.Path == "/api/shares":
 		handler.listOwner(response, request)
+	case (request.Method == http.MethodGet || request.Method == http.MethodHead) && strings.HasPrefix(request.URL.Path, "/api/shares/") && strings.Contains(strings.TrimPrefix(request.URL.Path, "/api/shares/"), "/files/"):
+		handler.ownerFile(response, request)
 	case request.Method == http.MethodGet && strings.HasPrefix(request.URL.Path, "/api/shares/"):
 		handler.owner(response, request)
 	case request.Method == http.MethodPatch && strings.HasPrefix(request.URL.Path, "/api/shares/"):
@@ -354,6 +356,10 @@ func (handler *Handler) download(response http.ResponseWriter, request *http.Req
 		writeError(response, http.StatusInternalServerError, "could not load file")
 		return
 	}
+	handler.serveFile(response, request, file)
+}
+
+func (handler *Handler) serveFile(response http.ResponseWriter, request *http.Request, file PublicDownload) {
 	release := handler.acquireDownload(response, request, downloadFile)
 	if release == nil {
 		return
@@ -367,12 +373,24 @@ func (handler *Handler) download(response http.ResponseWriter, request *http.Req
 	}
 	defer stored.Close()
 	name := safeDownloadName(file.Name)
-	disposition := mime.FormatMediaType("attachment", map[string]string{"filename": name})
+	dispositionType := "attachment"
+	contentType := "application/octet-stream"
+	if request.URL.Query().Get("preview") == "1" {
+		contentType, err = previewContentType(stored)
+		if err != nil {
+			writeError(response, http.StatusUnsupportedMediaType, "preview unavailable; download this file instead")
+			return
+		}
+		dispositionType = "inline"
+		response.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'; frame-ancestors 'self'")
+		response.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
+	}
+	disposition := mime.FormatMediaType(dispositionType, map[string]string{"filename": name})
 	if disposition == "" {
 		disposition = "attachment; filename=download"
 	}
 	response.Header().Set("Content-Disposition", disposition)
-	response.Header().Set("Content-Type", "application/octet-stream")
+	response.Header().Set("Content-Type", contentType)
 	http.ServeContent(publicResponseWriter{ResponseWriter: response}, request, name, time.Time{}, stored)
 }
 

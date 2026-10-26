@@ -19,6 +19,7 @@
     "@uppy/golden-retriever": "^5.2.1",
     "@uppy/react": "^5.2.0",
     "@uppy/tus": "^5.1.1",
+    "pdfjs-dist": "^6.4.299",
     "react": "^19.2.8",
     "react-dom": "^19.2.8",
     "react-router": "^8.3.0",

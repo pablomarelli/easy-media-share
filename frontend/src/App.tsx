@@ -11,6 +11,8 @@ import Uppy from "@uppy/core";
 import Dashboard from "@uppy/react/dashboard";
 import GoldenRetriever from "@uppy/golden-retriever";
 import Tus from "@uppy/tus";
+import { FileList } from "./FileList";
+import { formatBytes } from "./formatBytes";
 import "@uppy/core/css/style.min.css";
 import "@uppy/dashboard/css/style.min.css";
 import {
@@ -986,11 +988,15 @@ function ShareDetail({ onUpdated }: { onUpdated: () => void }) {
         <p>
           {share.completedFiles}/{share.files.length} uploaded
         </p>
-        <ul>
-          {share.files.map((file) => (
-            <li key={file.id}>{file.name}</li>
-          ))}
-        </ul>
+        <FileList
+          files={share.files}
+          fileURL={
+            share.status !== "pending" && displayStatus !== "cleanup_pending"
+              ? (fileID) =>
+                  `/api/shares/${encodeURIComponent(id)}/files/${encodeURIComponent(fileID)}`
+              : undefined
+          }
+        />
       </div>
     </section>
   );
@@ -1414,18 +1420,10 @@ function PublicSharePage() {
         </a>
       </div>
       {share.message && <p className="intro">{share.message}</p>}
-      <ul className="public-file-list">
-        {share.files.map((file) => (
-          <li key={file.id}>
-            <a href={publicFileURL(token, file.id)} aria-label={file.name}>
-              <strong>{file.name}</strong>
-              <span>
-                {file.contentType} · {formatBytes(file.sizeBytes)}
-              </span>
-            </a>
-          </li>
-        ))}
-      </ul>
+      <FileList
+        files={share.files}
+        fileURL={(fileID) => publicFileURL(token, fileID)}
+      />
     </section>
   );
 }
@@ -1437,15 +1435,6 @@ function PublicNotFound() {
       <h1>This share is not available.</h1>
     </section>
   );
-}
-
-function formatBytes(bytes: number) {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
-  if (bytes < 1024 * 1024 * 1024) {
-    return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
-  }
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GiB`;
 }
 
 function NotFound() {
