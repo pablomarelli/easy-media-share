@@ -23,6 +23,7 @@ type Handler struct {
 	service          *Service
 	uploadDirectory  string
 	downloads        *downloadLimiter
+	thumbnailSlots   chan struct{}
 	clientIPResolver func(*http.Request) string
 }
 
@@ -46,6 +47,7 @@ func NewHandler(service *Service, uploadDirectory string, options ...HandlerOpti
 		service:          service,
 		uploadDirectory:  uploadDirectory,
 		downloads:        newDownloadLimiter(4, 1),
+		thumbnailSlots:   make(chan struct{}, 2),
 		clientIPResolver: directClients.ClientIP,
 	}
 	for _, option := range options {
@@ -372,6 +374,10 @@ func (handler *Handler) serveFile(response http.ResponseWriter, request *http.Re
 		return
 	}
 	defer stored.Close()
+	if request.URL.Query().Get("thumbnail") == "1" {
+		handler.thumbnail(response, request, stored)
+		return
+	}
 	name := safeDownloadName(file.Name)
 	dispositionType := "attachment"
 	contentType := "application/octet-stream"

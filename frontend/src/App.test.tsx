@@ -72,6 +72,12 @@ describe("App", () => {
       await screen.findByRole("heading", { name: "Your shares" }),
     ).toBeInTheDocument();
     expect(screen.getByText("Summer trip")).toBeInTheDocument();
+    expect(
+      screen.getByRole("link", { name: "Summer trip" }).querySelector("img"),
+    ).toHaveAttribute(
+      "src",
+      "/api/shares/active-share/files/active-image?thumbnail=1",
+    );
     fireEvent.click(screen.getByRole("button", { name: "Revoked" }));
     expect(screen.getByText("Paused share")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Expired" }));
@@ -1169,6 +1175,7 @@ function mockAPI() {
             id: "active-share",
             status: "active",
             title: "Summer trip",
+            thumbnailFileId: "active-image",
             expiresAt: now + 3600,
             createdAt: 1787184000,
             expectedFiles: 2,

@@ -11,7 +11,8 @@ import Uppy from "@uppy/core";
 import Dashboard from "@uppy/react/dashboard";
 import GoldenRetriever from "@uppy/golden-retriever";
 import Tus from "@uppy/tus";
-import { FileList } from "./FileList";
+import { ShareFiles } from "./ShareFiles";
+import { ShareThumbnail } from "./ShareThumbnail";
 import { formatBytes } from "./formatBytes";
 import "@uppy/core/css/style.min.css";
 import "@uppy/dashboard/css/style.min.css";
@@ -478,16 +479,28 @@ function OwnerShares({ shares }: { shares: OwnerShareSummary[] }) {
         <ul className="owner-share-list">
           {visibleShares.map((share) => (
             <li key={share.id}>
-              <div>
-                <span className={`share-state share-state--${share.status}`}>
-                  {share.status}
-                </span>
-                <h3>
-                  <NavLink to={`/shares/${encodeURIComponent(share.id)}`}>
-                    {share.title}
-                  </NavLink>
-                </h3>
-              </div>
+              <NavLink
+                className="share-list-entry"
+                to={`/shares/${encodeURIComponent(share.id)}`}
+                aria-label={share.title}
+              >
+                <ShareThumbnail
+                  key={share.thumbnailFileId}
+                  shareID={share.id}
+                  fileID={
+                    share.status === "cleanup_pending" ||
+                    share.status === "pending"
+                      ? undefined
+                      : share.thumbnailFileId
+                  }
+                />
+                <div>
+                  <span className={`share-state share-state--${share.status}`}>
+                    {share.status}
+                  </span>
+                  <h3>{share.title}</h3>
+                </div>
+              </NavLink>
               <div className="share-summary">
                 <span>
                   {share.completedFiles}/{share.expectedFiles} files
@@ -855,149 +868,148 @@ function ShareDetail({ onUpdated }: { onUpdated: () => void }) {
           {displayStatus}
         </span>
       </div>
-      {displayStatus === "expired" && (
-        <p className="share-detail-notice">
-          This share is private. Choose a future expiration or no expiration to
-          restore the same public link during its grace period.
-        </p>
-      )}
-      {displayStatus === "revoked" && (
-        <p className="share-detail-notice">
-          This share is private. Reactivate it before expiration to restore the
-          same public link.
-        </p>
-      )}
-      {displayStatus === "cleanup_pending" && (
-        <p className="share-detail-notice">
-          {cleanupAction === "cancel"
-            ? "Cancellation queued. Uploaded portions and completed files are being removed."
-            : "Deletion queued. The public link is private while files and metadata are removed."}
-        </p>
-      )}
-      {share.publicPath && displayStatus === "active" && (
-        <div className="share-link-panel">
-          {!linkUncertain && (
-            <>
-              <label>
-                Public link
-                <input aria-label="Public link" readOnly value={publicURL} />
-              </label>
-              <div className="share-link-actions">
-                <button type="button" disabled={busy} onClick={copyLink}>
-                  {copying ? "Copying..." : "Copy link"}
-                </button>
-                <a className="open-public-share" href={share.publicPath}>
-                  Open public share
-                </a>
-                <button type="button" disabled={busy} onClick={rotateLink}>
-                  {rotating ? "Rotating..." : "Rotate link"}
-                </button>
-              </div>
-            </>
-          )}
-          {linkFeedback && (
-            <p role={linkFeedback.kind === "error" ? "alert" : "status"}>
-              {linkFeedback.message}
-            </p>
-          )}
-        </div>
-      )}
-      {(displayStatus === "active" || displayStatus === "revoked") && (
-        <div className="share-access-actions">
-          {!linkUncertain && (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() =>
-                changeAccess(displayStatus === "active" ? "revoked" : "active")
-              }
-            >
-              {changingAccess
-                ? "Updating access..."
-                : displayStatus === "active"
-                  ? "Revoke access"
-                  : "Reactivate share"}
-            </button>
-          )}
-          {accessFeedback && (
-            <p role={accessFeedback.kind === "error" ? "alert" : "status"}>
-              {accessFeedback.message}
-            </p>
-          )}
-        </div>
-      )}
-      {displayStatus !== "cleanup_pending" && (
-        <>
-          <div className="share-delete-actions">
-            <button type="button" disabled={busy} onClick={removeShare}>
-              {deleting
-                ? share.status === "pending"
-                  ? "Canceling..."
-                  : "Deleting..."
-                : share.status === "pending"
-                  ? "Cancel upload batch"
-                  : "Permanently delete share"}
-            </button>
-            {deleteFeedback && <p role="alert">{deleteFeedback}</p>}
+      <ShareFiles
+        key={share.id}
+        files={share.files}
+        completedFiles={share.completedFiles}
+        fileURL={
+          share.status !== "pending" && displayStatus !== "cleanup_pending"
+            ? (fileID) =>
+                `/api/shares/${encodeURIComponent(id)}/files/${encodeURIComponent(fileID)}`
+            : undefined
+        }
+      >
+        {displayStatus === "expired" && (
+          <p className="share-detail-notice">
+            This share is private. Choose a future expiration or no expiration
+            to restore the same public link during its grace period.
+          </p>
+        )}
+        {displayStatus === "revoked" && (
+          <p className="share-detail-notice">
+            This share is private. Reactivate it before expiration to restore
+            the same public link.
+          </p>
+        )}
+        {displayStatus === "cleanup_pending" && (
+          <p className="share-detail-notice">
+            {cleanupAction === "cancel"
+              ? "Cancellation queued. Uploaded portions and completed files are being removed."
+              : "Deletion queued. The public link is private while files and metadata are removed."}
+          </p>
+        )}
+        {share.publicPath && displayStatus === "active" && (
+          <div className="share-link-panel">
+            {!linkUncertain && (
+              <>
+                <label>
+                  Public link
+                  <input aria-label="Public link" readOnly value={publicURL} />
+                </label>
+                <div className="share-link-actions">
+                  <button type="button" disabled={busy} onClick={copyLink}>
+                    {copying ? "Copying..." : "Copy link"}
+                  </button>
+                  <a className="open-public-share" href={share.publicPath}>
+                    Open public share
+                  </a>
+                  <button type="button" disabled={busy} onClick={rotateLink}>
+                    {rotating ? "Rotating..." : "Rotate link"}
+                  </button>
+                </div>
+              </>
+            )}
+            {linkFeedback && (
+              <p role={linkFeedback.kind === "error" ? "alert" : "status"}>
+                {linkFeedback.message}
+              </p>
+            )}
           </div>
-          <form className="share-editor" onSubmit={save}>
-            <label>
-              Title
-              <input
-                value={title}
-                maxLength={255}
-                onChange={(event) => setTitle(event.target.value)}
-              />
-            </label>
-            <label>
-              Message
-              <textarea
-                value={message}
-                maxLength={4000}
-                rows={6}
-                onChange={(event) => setMessage(event.target.value)}
-              />
-            </label>
-            <label>
-              Expiration
-              <input
-                type="datetime-local"
-                value={expiration}
-                disabled={noExpiration}
-                required={!noExpiration}
-                onChange={(event) => setExpiration(event.target.value)}
-              />
-            </label>
-            <label className="checkbox-field">
-              <input
-                type="checkbox"
-                checked={noExpiration}
-                onChange={(event) => setNoExpiration(event.target.checked)}
-              />
-              No expiration
-            </label>
-            {saveError && <p role="alert">{saveError}</p>}
-            <button type="submit" disabled={busy}>
-              {saving ? "Saving..." : "Save changes"}
-            </button>
-          </form>
-        </>
-      )}
-      <div className="share-detail-files">
-        <h2>Files</h2>
-        <p>
-          {share.completedFiles}/{share.files.length} uploaded
-        </p>
-        <FileList
-          files={share.files}
-          fileURL={
-            share.status !== "pending" && displayStatus !== "cleanup_pending"
-              ? (fileID) =>
-                  `/api/shares/${encodeURIComponent(id)}/files/${encodeURIComponent(fileID)}`
-              : undefined
-          }
-        />
-      </div>
+        )}
+        {(displayStatus === "active" || displayStatus === "revoked") && (
+          <div className="share-access-actions">
+            {!linkUncertain && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() =>
+                  changeAccess(
+                    displayStatus === "active" ? "revoked" : "active",
+                  )
+                }
+              >
+                {changingAccess
+                  ? "Updating access..."
+                  : displayStatus === "active"
+                    ? "Revoke access"
+                    : "Reactivate share"}
+              </button>
+            )}
+            {accessFeedback && (
+              <p role={accessFeedback.kind === "error" ? "alert" : "status"}>
+                {accessFeedback.message}
+              </p>
+            )}
+          </div>
+        )}
+        {displayStatus !== "cleanup_pending" && (
+          <>
+            <div className="share-delete-actions">
+              <button type="button" disabled={busy} onClick={removeShare}>
+                {deleting
+                  ? share.status === "pending"
+                    ? "Canceling..."
+                    : "Deleting..."
+                  : share.status === "pending"
+                    ? "Cancel upload batch"
+                    : "Permanently delete share"}
+              </button>
+              {deleteFeedback && <p role="alert">{deleteFeedback}</p>}
+            </div>
+            <form className="share-editor" onSubmit={save}>
+              <label>
+                Title
+                <input
+                  value={title}
+                  maxLength={255}
+                  onChange={(event) => setTitle(event.target.value)}
+                />
+              </label>
+              <label>
+                Message
+                <textarea
+                  value={message}
+                  maxLength={4000}
+                  rows={6}
+                  onChange={(event) => setMessage(event.target.value)}
+                />
+              </label>
+              <label>
+                Expiration
+                <input
+                  type="datetime-local"
+                  value={expiration}
+                  disabled={noExpiration}
+                  required={!noExpiration}
+                  onChange={(event) => setExpiration(event.target.value)}
+                />
+              </label>
+              <label className="checkbox-field">
+                <input
+                  type="checkbox"
+                  checked={noExpiration}
+                  onChange={(event) => setNoExpiration(event.target.checked)}
+                />
+                No expiration
+              </label>
+              {saveError && <p role="alert">{saveError}</p>}
+              <button type="submit" disabled={busy}>
+                {saving ? "Saving..." : "Save changes"}
+              </button>
+            </form>
+          </>
+        )}
+      </ShareFiles>
     </section>
   );
 }
@@ -1420,7 +1432,8 @@ function PublicSharePage() {
         </a>
       </div>
       {share.message && <p className="intro">{share.message}</p>}
-      <FileList
+      <ShareFiles
+        key={token}
         files={share.files}
         fileURL={(fileID) => publicFileURL(token, fileID)}
       />

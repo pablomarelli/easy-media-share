@@ -78,11 +78,17 @@ peer are ignored; with no trusted proxies configured, limits use the direct TCP 
 
 ## File previews
 
-Recipients can expand previews on public share pages, and owners can preview completed shares
-from their dashboard's share detail page. Images, browser-supported audio/video, and PDFs are
-supported; other formats remain download-only. Previews load on demand, and closing one releases
-its player or PDF document. PDF pages are rendered locally with PDF.js, not embedded as active
-uploaded documents. Files are never sent to an external preview service.
+Image shares show a small thumbnail in the dashboard list. Completed shares open with a gallery
+above the owner's public link, and recipients get the same gallery on public share pages.
+Previous/Next controls browse files; the file list can also select a preview. Only the selected
+file loads, and switching files releases its player or PDF document. Images, browser-supported
+audio/video, and PDFs are supported; other formats remain download-only. PDF pages are rendered
+locally with PDF.js, not embedded as active uploaded documents. Files are never sent to an
+external preview service.
+
+Dashboard thumbnails are lazy-loaded, re-encoded PNGs with a maximum side of 192 pixels. Image
+decoding is bounded to 24 million pixels and 64 MiB of input; images outside those limits use
+the file fallback in the list but remain available for full previews and downloads.
 
 The server checks file signatures before allowing inline delivery. HTML, SVG, and unknown
 formats cannot be previewed. Preview streams use the existing download concurrency limits and

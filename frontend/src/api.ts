@@ -49,6 +49,7 @@ export type OwnerShareSummary = {
   expectedFiles: number;
   completedFiles: number;
   publicPath?: string;
+  thumbnailFileId?: string;
 };
 
 export type ShareUpdate = {

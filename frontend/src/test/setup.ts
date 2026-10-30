@@ -41,3 +41,6 @@ class ResizeObserverStub implements ResizeObserver {
 }
 
 globalThis.ResizeObserver = ResizeObserverStub;
+
+// jsdom has no layout engine, so scrolling needs a browser API stand-in.
+HTMLElement.prototype.scrollIntoView = () => {};

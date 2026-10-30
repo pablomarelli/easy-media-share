@@ -71,14 +71,15 @@ type OwnerShare struct {
 }
 
 type OwnerShareSummary struct {
-	ID             string `json:"id"`
-	Status         string `json:"status"`
-	Title          string `json:"title"`
-	ExpiresAt      *int64 `json:"expiresAt"`
-	CreatedAt      int64  `json:"createdAt"`
-	ExpectedFiles  int    `json:"expectedFiles"`
-	CompletedFiles int    `json:"completedFiles"`
-	PublicPath     string `json:"publicPath,omitempty"`
+	ID              string `json:"id"`
+	Status          string `json:"status"`
+	Title           string `json:"title"`
+	ExpiresAt       *int64 `json:"expiresAt"`
+	CreatedAt       int64  `json:"createdAt"`
+	ExpectedFiles   int    `json:"expectedFiles"`
+	CompletedFiles  int    `json:"completedFiles"`
+	PublicPath      string `json:"publicPath,omitempty"`
+	ThumbnailFileID string `json:"thumbnailFileId,omitempty"`
 }
 
 type OwnerPublicLink struct {
@@ -520,7 +521,16 @@ func (service *Service) ListOwner(ctx context.Context, ownerID int64, status str
 		       CASE WHEN COUNT(expected.id) = 0
 		         THEN (SELECT COUNT(*) FROM files WHERE files.share_id = shares.id)
 		         ELSE COUNT(expected.completed_file_id)
-		       END
+		       END,
+		       CASE WHEN shares.status NOT IN ('pending', 'cleanup_pending') THEN (
+		         SELECT COALESCE(image_expected.id, image_files.id)
+		         FROM files image_files
+		         LEFT JOIN share_expected_files image_expected ON image_expected.completed_file_id = image_files.id
+		         WHERE image_files.share_id = shares.id AND image_files.owner_id = shares.owner_id
+		           AND image_files.content_type IN ('image/jpeg', 'image/png', 'image/gif', 'image/webp', 'image/bmp')
+		         ORDER BY image_expected.position IS NULL, image_expected.position, image_files.created_at, image_files.id
+		         LIMIT 1
+		       ) END
 		FROM shares
 		LEFT JOIN share_expected_files expected ON expected.share_id = shares.id
 		WHERE shares.owner_id = ?
@@ -541,15 +551,18 @@ func (service *Service) ListOwner(ctx context.Context, ownerID int64, status str
 		var share OwnerShareSummary
 		var expiresAt sql.NullInt64
 		var token string
+		var thumbnailFileID sql.NullString
 		if err := rows.Scan(
 			&share.ID, &share.Status, &share.Title, &expiresAt, &share.CreatedAt, &token,
 			&share.ExpectedFiles, &share.CompletedFiles,
+			&thumbnailFileID,
 		); err != nil {
 			return nil, fmt.Errorf("scan owner share: %w", err)
 		}
 		if expiresAt.Valid {
 			share.ExpiresAt = &expiresAt.Int64
 		}
+		share.ThumbnailFileID = thumbnailFileID.String
 		if share.Status == StatusActive {
 			share.PublicPath = "/s/" + token
 		}
