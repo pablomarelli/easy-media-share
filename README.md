@@ -102,8 +102,18 @@ make format-check
 make lint
 make test
 make build
+make build-cli
+make build-cli-all
 make docker-build
 ```
+
+## Native CLI (`cli/`)
+
+`cli/` contains a standalone, zero-dependency Go client (`ems`) for macOS, Linux, and Windows that
+authenticates via Personal Access Tokens (managed in **Native & Tokens** at `/devices`), uploads
+files via the resumable `tus` protocol, copies the public link to the clipboard, sends a native
+desktop notification, and optionally installs/uninstalls user-level file manager context menus
+(`ems install-integration` / `ems uninstall-integration`). See [cli/README.md](cli/README.md).
 
 Run the production container locally:
 

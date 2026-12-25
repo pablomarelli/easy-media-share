@@ -15,7 +15,26 @@ type healthResponse struct {
 	Version string `json:"version"`
 }
 
-func New(frontend fs.FS, version string, authenticate auth.Middleware, uploadHandler http.Handler, uploadConfig http.HandlerFunc, shareHandler http.Handler) http.Handler {
+type Option func(*serverOptions)
+
+type serverOptions struct {
+	tokenHandler http.Handler
+}
+
+func WithTokenHandler(handler http.Handler) Option {
+	return func(opts *serverOptions) {
+		opts.tokenHandler = handler
+	}
+}
+
+func New(frontend fs.FS, version string, authenticate auth.Middleware, uploadHandler http.Handler, uploadConfig http.HandlerFunc, shareHandler http.Handler, options ...Option) http.Handler {
+	var opts serverOptions
+	for _, option := range options {
+		if option != nil {
+			option(&opts)
+		}
+	}
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/health", func(response http.ResponseWriter, _ *http.Request) {
 		response.Header().Set("Content-Type", "application/json")
@@ -31,6 +50,10 @@ func New(frontend fs.FS, version string, authenticate auth.Middleware, uploadHan
 	protectedAPI.Handle("/api/uploads/", uploadHandler)
 	protectedAPI.Handle("/api/shares", shareHandler)
 	protectedAPI.Handle("/api/shares/", shareHandler)
+	if opts.tokenHandler != nil {
+		protectedAPI.Handle("/api/tokens", opts.tokenHandler)
+		protectedAPI.Handle("/api/tokens/", opts.tokenHandler)
+	}
 	protectedAPI.Handle("/api/", http.NotFoundHandler())
 	mux.Handle("/api/", authenticate(protectedAPI))
 

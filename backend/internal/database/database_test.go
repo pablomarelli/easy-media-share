@@ -22,8 +22,8 @@ func TestOpenAppliesMigrationsIdempotently(t *testing.T) {
 		if err := db.QueryRow("SELECT COUNT(*) FROM schema_migrations").Scan(&migrations); err != nil {
 			t.Fatalf("count migrations: %v", err)
 		}
-		if migrations != 6 {
-			t.Fatalf("expected 6 migrations, got %d", migrations)
+		if migrations != 7 {
+			t.Fatalf("expected 7 migrations, got %d", migrations)
 		}
 
 		var status string
@@ -58,6 +58,13 @@ func TestOpenAppliesMigrationsIdempotently(t *testing.T) {
 			WHERE name = 'pending_activity_at'
 		`).Scan(&activityColumn); err != nil {
 			t.Fatalf("find pending activity column: %v", err)
+		}
+		var tokensTable string
+		if err := db.QueryRow(`
+			SELECT name FROM sqlite_master
+			WHERE type = 'table' AND name = 'api_tokens'
+		`).Scan(&tokensTable); err != nil {
+			t.Fatalf("find api tokens table: %v", err)
 		}
 		if err := db.Close(); err != nil {
 			t.Fatalf("close database: %v", err)

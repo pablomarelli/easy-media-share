@@ -19,6 +19,7 @@ import (
 	"github.com/pablomarelli/easy-media-share/backend/internal/database"
 	"github.com/pablomarelli/easy-media-share/backend/internal/httpserver"
 	"github.com/pablomarelli/easy-media-share/backend/internal/shares"
+	"github.com/pablomarelli/easy-media-share/backend/internal/tokens"
 	"github.com/pablomarelli/easy-media-share/backend/internal/uploads"
 	"github.com/pablomarelli/easy-media-share/backend/internal/users"
 )
@@ -45,6 +46,7 @@ func run() error {
 	defer db.Close()
 
 	userRepository := users.NewRepository(db)
+	tokenService := tokens.New(db)
 	var identityResolver auth.Resolver = auth.AuthentikResolver{}
 	if cfg.AuthMode == config.AuthModeDevelopment {
 		identityResolver = auth.DevelopmentResolver{Identity: users.Identity{
@@ -54,7 +56,7 @@ func run() error {
 			DisplayName: cfg.DevelopmentName,
 		}}
 	}
-	authenticate := auth.RequireUser(identityResolver, userRepository)
+	authenticate := auth.RequireUserWithTokens(identityResolver, userRepository, tokenService)
 	shareService := shares.New(db, shares.Limits{
 		MaxFileSize:  cfg.MaxFileSize,
 		MaxBatchSize: cfg.MaxDropSize,
@@ -83,7 +85,7 @@ func run() error {
 			cfg.UploadDir,
 			shares.WithDownloadConcurrency(cfg.MaxConcurrentFileDownloadsPerIP, cfg.MaxConcurrentZIPDownloadsPerIP),
 			shares.WithClientIPResolver(clientIPs.ClientIP),
-		)),
+		), httpserver.WithTokenHandler(tokens.NewHandler(tokenService))),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 	}

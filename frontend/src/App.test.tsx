@@ -57,16 +57,8 @@ describe("App", () => {
       </StrictMode>,
     );
 
-    expect(
-      screen.getByRole("heading", {
-        name: "Share without handing your files to someone else.",
-      }),
-    ).toBeInTheDocument();
     expect(await screen.findByText("online")).toBeInTheDocument();
     expect(screen.getByText("Local Developer")).toBeInTheDocument();
-    expect(
-      screen.getByText("Signed in as Local Developer"),
-    ).toBeInTheDocument();
     expect(await screen.findByLabelText("Upload files")).toBeInTheDocument();
     expect(
       await screen.findByRole("heading", { name: "Your shares" }),
@@ -78,6 +70,14 @@ describe("App", () => {
       "src",
       "/api/shares/active-share/files/active-image?thumbnail=1",
     );
+    fireEvent.change(screen.getByLabelText("Search shares"), {
+      target: { value: "Summer" },
+    });
+    expect(screen.getByText("Summer trip")).toBeInTheDocument();
+    expect(screen.queryByText("Paused share")).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Search shares"), {
+      target: { value: "" },
+    });
     fireEvent.click(screen.getByRole("button", { name: "Revoked" }));
     expect(screen.getByText("Paused share")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Expired" }));
@@ -878,7 +878,7 @@ describe("App", () => {
     );
     expect(
       await screen.findByRole("heading", {
-        name: "Share without handing your files to someone else.",
+        name: "Your shares",
       }),
     ).toBeInTheDocument();
     expect(screen.queryByLabelText("Title")).not.toBeInTheDocument();
@@ -1126,6 +1126,77 @@ describe("App", () => {
     expect(shareLoads).toBe(1);
     await vi.advanceTimersByTimeAsync(1);
     await vi.waitFor(() => expect(shareLoads).toBe(2));
+  });
+
+  it("manages native CLI API tokens from the devices page", async () => {
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    let tokens = [
+      {
+        id: "tok-1",
+        name: "Workstation",
+        prefix: "ems_existing",
+        createdAt: "2026-08-25T10:00:00Z",
+        lastUsedAt: null,
+      },
+    ];
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = String(input);
+      if (url.endsWith("/api/tokens") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as { name: string };
+        const created = {
+          id: "tok-2",
+          name: body.name,
+          prefix: "ems_new12345",
+          token: "ems_new12345secret",
+          createdAt: "2026-08-26T10:00:00Z",
+          lastUsedAt: null,
+        };
+        tokens = [created, ...tokens];
+        return Promise.resolve(Response.json(created, { status: 201 }));
+      }
+      if (url.endsWith("/api/tokens/tok-2") && init?.method === "DELETE") {
+        tokens = tokens.filter((item) => item.id !== "tok-2");
+        return Promise.resolve(new Response(null, { status: 204 }));
+      }
+      if (url.endsWith("/api/tokens")) {
+        return Promise.resolve(Response.json(tokens));
+      }
+      if (url.endsWith("/api/shares")) {
+        return Promise.resolve(Response.json([]));
+      }
+      if (url.endsWith("/api/uploads/config")) {
+        return Promise.resolve(
+          Response.json({
+            maxFileSize: 1024,
+            maxDropSize: 2048,
+            maxFilesPerDrop: 2,
+            chunkSize: 512,
+          }),
+        );
+      }
+      return Promise.resolve(userResponse());
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/devices"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText("Workstation")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Device name"), {
+      target: { value: "MacBook Pro" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Generate token" }));
+    expect(await screen.findByLabelText("New API token")).toHaveValue(
+      "ems_new12345secret",
+    );
+
+    const revokeButtons = screen.getAllByRole("button", { name: "Revoke" });
+    fireEvent.click(revokeButtons[0]);
+    await vi.waitFor(() =>
+      expect(screen.queryByText("MacBook Pro")).not.toBeInTheDocument(),
+    );
   });
 });
 

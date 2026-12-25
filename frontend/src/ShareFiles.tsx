@@ -38,6 +38,15 @@ export function ShareFiles({
           className="share-gallery"
           aria-label="File preview"
           tabIndex={-1}
+          onKeyDown={(event) => {
+            if (event.key === "ArrowLeft" && index > 0) {
+              event.preventDefault();
+              setSelectedID(files[index - 1].id);
+            } else if (event.key === "ArrowRight" && index < files.length - 1) {
+              event.preventDefault();
+              setSelectedID(files[index + 1].id);
+            }
+          }}
         >
           <div className="share-gallery-heading">
             <strong>{selected.name}</strong>

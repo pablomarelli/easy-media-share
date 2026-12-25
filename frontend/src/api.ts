@@ -84,6 +84,18 @@ export type PublicShare = {
   }>;
 };
 
+export type ApiToken = {
+  id: string;
+  name: string;
+  prefix: string;
+  createdAt: string;
+  lastUsedAt: string | null;
+};
+
+export type CreatedApiToken = ApiToken & {
+  token: string;
+};
+
 export class APIError extends Error {
   constructor(
     message: string,
@@ -242,4 +254,46 @@ export function publicFileURL(token: string, fileID: string): string {
 
 export function publicDownloadAllURL(token: string): string {
   return `/api/public/shares/${encodeURIComponent(token)}/download`;
+}
+
+export async function listApiTokens(signal?: AbortSignal): Promise<ApiToken[]> {
+  const response = await fetch("/api/tokens", {
+    signal,
+    headers: { Accept: "application/json" },
+  });
+  if (!response.ok) {
+    throw new APIError(
+      `API tokens request failed with ${response.status}`,
+      response.status,
+    );
+  }
+  return (await response.json()) as ApiToken[];
+}
+
+export async function createApiToken(name: string): Promise<CreatedApiToken> {
+  const response = await fetch("/api/tokens", {
+    method: "POST",
+    headers: { Accept: "application/json", "Content-Type": "application/json" },
+    body: JSON.stringify({ name }),
+  });
+  if (!response.ok) {
+    throw new APIError(
+      `Create token request failed with ${response.status}`,
+      response.status,
+    );
+  }
+  return (await response.json()) as CreatedApiToken;
+}
+
+export async function deleteApiToken(id: string): Promise<void> {
+  const response = await fetch(`/api/tokens/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+    headers: { Accept: "application/json" },
+  });
+  if (!response.ok) {
+    throw new APIError(
+      `Revoke token request failed with ${response.status}`,
+      response.status,
+    );
+  }
 }

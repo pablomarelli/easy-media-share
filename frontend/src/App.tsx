@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   NavLink,
   Route,
@@ -8,14 +8,12 @@ import {
   useParams,
 } from "react-router";
 import Uppy from "@uppy/core";
-import Dashboard from "@uppy/react/dashboard";
 import GoldenRetriever from "@uppy/golden-retriever";
 import Tus from "@uppy/tus";
+import { DevicesPage } from "./DevicesPage";
 import { ShareFiles } from "./ShareFiles";
 import { ShareThumbnail } from "./ShareThumbnail";
-import { formatBytes } from "./formatBytes";
-import "@uppy/core/css/style.min.css";
-import "@uppy/dashboard/css/style.min.css";
+import { UploadComposer } from "./UploadComposer";
 import {
   deleteShare,
   getCurrentUser,
@@ -36,24 +34,44 @@ import {
   type UploadConfig,
   updateShare,
 } from "./api";
-import {
-  cancelShareUpload,
-  destroyShareUppy,
-  installBatchCancellationHandlers,
-  prepareShareUpload,
-  publishedShareFor,
-  restoredShareFor,
-  type ShareUploadMeta,
-} from "./shareUpload";
+import { destroyShareUppy, type ShareUploadMeta } from "./shareUpload";
 
 type ServerStatus = "checking" | "online" | "offline";
+type Theme = "light" | "dark";
+
+function useTheme(): [Theme, () => void] {
+  const [theme, setTheme] = useState<Theme>(() => {
+    try {
+      const saved = localStorage.getItem("ems-theme");
+      if (saved === "light" || saved === "dark") return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return "light";
+  });
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+    try {
+      localStorage.setItem("ems-theme", theme);
+    } catch {
+      // ignore storage errors
+    }
+  }, [theme]);
+
+  return [
+    theme,
+    () => setTheme((current) => (current === "dark" ? "light" : "dark")),
+  ];
+}
 
 export function App() {
   const location = useLocation();
+  const [theme, toggleTheme] = useTheme();
   if (location.pathname.startsWith("/s/")) {
-    return <PublicApp />;
+    return <PublicApp theme={theme} onToggleTheme={toggleTheme} />;
   }
-  return <OwnerApp />;
+  return <OwnerApp theme={theme} onToggleTheme={toggleTheme} />;
 }
 
 export async function prepareRecoveryServiceWorker(): Promise<boolean> {
@@ -106,7 +124,13 @@ export async function prepareRecoveryServiceWorker(): Promise<boolean> {
   }
 }
 
-function OwnerApp() {
+function OwnerApp({
+  theme,
+  onToggleTheme,
+}: {
+  theme: Theme;
+  onToggleTheme: () => void;
+}) {
   const location = useLocation();
   const [serverStatus, setServerStatus] = useState<ServerStatus>("checking");
   const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null);
@@ -256,21 +280,34 @@ function OwnerApp() {
   return (
     <div className="app-shell">
       <header className="topbar">
-        <NavLink className="brand" to="/" aria-label="Easy Media Share home">
-          <span className="brand-mark" aria-hidden="true">
-            EMS
-          </span>
-          <span>Easy Media Share</span>
-        </NavLink>
-
-        <nav aria-label="Primary navigation">
-          <NavLink to="/" end>
-            Dashboard
+        <div className="topbar-left">
+          <NavLink className="brand" to="/" aria-label="Easy Media Share home">
+            <span className="brand-mark" aria-hidden="true">
+              EMS
+            </span>
+            <span>Easy Media Share</span>
           </NavLink>
-          <NavLink to="/about">About</NavLink>
-        </nav>
+
+          <nav className="primary-nav" aria-label="Primary navigation">
+            <NavLink to="/" end>
+              Dashboard
+            </NavLink>
+            <NavLink to="/devices">Native &amp; Tokens</NavLink>
+            <NavLink to="/about">About</NavLink>
+          </nav>
+        </div>
 
         <div className="account-area">
+          <button
+            type="button"
+            className="theme-toggle"
+            onClick={onToggleTheme}
+            aria-label={
+              theme === "dark" ? "Switch to light mode" : "Switch to dark mode"
+            }
+          >
+            {theme === "dark" ? "Light" : "Dark"}
+          </button>
           <div
             className={`server-status server-status--${serverStatus}`}
             role="status"
@@ -282,10 +319,9 @@ function OwnerApp() {
         </div>
       </header>
 
-      <main>
+      <main className="main-container">
         <div hidden={location.pathname !== "/"}>
           <Home
-            currentUser={currentUser}
             uploadConfig={uploadConfig}
             uppy={uppy}
             ownerShares={ownerShares}
@@ -297,6 +333,7 @@ function OwnerApp() {
         </div>
         <Routes>
           <Route index element={null} />
+          <Route path="devices" element={<DevicesPage />} />
           <Route path="about" element={<About />} />
           <Route
             path="shares/:id"
@@ -330,14 +367,12 @@ function UserBadge({ user }: { user: CurrentUser }) {
 }
 
 function Home({
-  currentUser,
   uploadConfig,
   uppy,
   ownerShares,
   ownerSharesError,
   onSharePublished,
 }: {
-  currentUser: CurrentUser | null;
   uploadConfig: UploadConfig | null;
   uppy: Uppy<ShareUploadMeta, Record<string, never>> | null;
   ownerShares: OwnerShareSummary[] | null;
@@ -345,57 +380,38 @@ function Home({
   onSharePublished: () => void;
 }) {
   return (
-    <section className="dashboard">
-      <div className="eyebrow">
-        {currentUser
-          ? `Signed in as ${currentUser.displayName}`
-          : "Your files. Your infrastructure."}
+    <section className="split-dashboard">
+      <div className="split-left">
+        {uploadConfig && uppy ? (
+          <UploadComposer
+            config={uploadConfig}
+            uppy={uppy}
+            onSharePublished={onSharePublished}
+          />
+        ) : (
+          <div className="composer-card">
+            <div className="upload-loading" role="status">
+              Preparing secure uploads...
+            </div>
+          </div>
+        )}
       </div>
-      <h1>Share without handing your files to someone else.</h1>
-      <p className="intro">
-        A private control room for publishing media, files, and static sites
-        from your homelab.
-      </p>
 
-      {uploadConfig && uppy ? (
-        <UploadArea
-          config={uploadConfig}
-          uppy={uppy}
-          onSharePublished={onSharePublished}
-        />
-      ) : (
-        <div className="upload-loading" role="status">
-          Preparing secure uploads...
-        </div>
-      )}
-
-      {ownerShares && <OwnerShares shares={ownerShares} />}
-      {ownerSharesError && (
-        <p className="owner-shares-error" role="alert">
-          Shares are unavailable. Uploads are still ready.
-        </p>
-      )}
-
-      <div className="status-grid">
-        <article>
-          <span>01</span>
-          <h2>Upload</h2>
-          <p>Resumable transfers built for desktop and mobile connections.</p>
-        </article>
-        <article>
-          <span>02</span>
-          <h2>Control</h2>
-          <p>
-            Choose expiration, passwords, and exactly what visitors can access.
+      <div className="split-right">
+        {ownerSharesError && (
+          <p className="owner-shares-error" role="alert">
+            Shares are unavailable. Uploads are still ready.
           </p>
-        </article>
-        <article>
-          <span>03</span>
-          <h2>Share</h2>
-          <p>
-            Send one clean link while the original files stay on your hardware.
-          </p>
-        </article>
+        )}
+        {ownerShares ? (
+          <OwnerShares shares={ownerShares} />
+        ) : (
+          !ownerSharesError && (
+            <div className="library-loading" role="status">
+              Loading your shares...
+            </div>
+          )
+        )}
       </div>
     </section>
   );
@@ -405,7 +421,10 @@ type OwnerShareFilter = "all" | OwnerShareSummary["status"];
 
 function OwnerShares({ shares }: { shares: OwnerShareSummary[] }) {
   const [filter, setFilter] = useState<OwnerShareFilter>("all");
+  const [query, setQuery] = useState("");
+  const [copiedId, setCopiedId] = useState<string | null>(null);
   const [now, setNow] = useState(Date.now);
+
   useEffect(() => {
     const nextExpiration = Math.min(
       ...shares
@@ -424,6 +443,7 @@ function OwnerShares({ shares }: { shares: OwnerShareSummary[] }) {
     );
     return () => window.clearTimeout(timer);
   }, [now, shares]);
+
   const effectiveShares = shares.map((share) =>
     (share.status === "active" || share.status === "revoked") &&
     share.expiresAt !== null &&
@@ -431,25 +451,55 @@ function OwnerShares({ shares }: { shares: OwnerShareSummary[] }) {
       ? { ...share, status: "expired" as const, publicPath: undefined }
       : share,
   );
-  const visibleShares =
-    filter === "all"
-      ? effectiveShares
-      : effectiveShares.filter((share) => share.status === filter);
+
+  const normalizedQuery = query.trim().toLowerCase();
+  const visibleShares = effectiveShares.filter((share) => {
+    if (filter !== "all" && share.status !== filter) return false;
+    if (
+      normalizedQuery &&
+      !share.title.toLowerCase().includes(normalizedQuery)
+    ) {
+      return false;
+    }
+    return true;
+  });
+
   const filters: Array<{ value: OwnerShareFilter; label: string }> = [
     { value: "all", label: "All" },
-    { value: "pending", label: "Pending" },
     { value: "active", label: "Active" },
+    { value: "pending", label: "Pending" },
     { value: "revoked", label: "Revoked" },
     { value: "expired", label: "Expired" },
     { value: "cleanup_pending", label: "Deleting" },
   ];
 
+  const handleQuickCopy = async (share: OwnerShareSummary) => {
+    if (!share.publicPath) return;
+    const fullURL = new URL(share.publicPath, window.location.origin).href;
+    try {
+      await navigator.clipboard.writeText(fullURL);
+      setCopiedId(share.id);
+      window.setTimeout(() => {
+        setCopiedId((current) => (current === share.id ? null : current));
+      }, 2000);
+    } catch {
+      // Clipboard unavailable
+    }
+  };
+
   return (
     <section className="owner-shares" aria-labelledby="owner-shares-title">
       <div className="owner-shares-heading">
-        <div>
-          <div className="eyebrow">Library</div>
-          <h2 id="owner-shares-title">Your shares</h2>
+        <div className="owner-shares-title-row">
+          <h1 id="owner-shares-title">Your shares</h1>
+          <input
+            type="search"
+            className="library-search"
+            aria-label="Search shares"
+            placeholder="Search shares..."
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+          />
         </div>
         <div className="share-filters" aria-label="Filter shares">
           {filters.map(({ value, label }) => (
@@ -471,14 +521,17 @@ function OwnerShares({ shares }: { shares: OwnerShareSummary[] }) {
           ))}
         </div>
       </div>
+
       {visibleShares.length === 0 ? (
-        <p className="owner-shares-empty">
-          No {filter === "all" ? "" : `${filter} `}shares.
-        </p>
+        <div className="owner-shares-empty">
+          {normalizedQuery
+            ? `No shares matching "${query.trim()}".`
+            : `No ${filter === "all" ? "" : `${filter} `}shares yet.`}
+        </div>
       ) : (
         <ul className="owner-share-list">
           {visibleShares.map((share) => (
-            <li key={share.id}>
+            <li key={share.id} className="share-card-row">
               <NavLink
                 className="share-list-entry"
                 to={`/shares/${encodeURIComponent(share.id)}`}
@@ -494,18 +547,40 @@ function OwnerShares({ shares }: { shares: OwnerShareSummary[] }) {
                       : share.thumbnailFileId
                   }
                 />
-                <div>
-                  <span className={`share-state share-state--${share.status}`}>
-                    {share.status}
-                  </span>
-                  <h3>{share.title}</h3>
+                <div className="share-entry-body">
+                  <div className="share-entry-top">
+                    <h3>{share.title}</h3>
+                    <span
+                      className={`share-state share-state--${share.status}`}
+                    >
+                      {share.status}
+                    </span>
+                  </div>
+                  <div className="share-entry-meta">
+                    <span>
+                      {share.completedFiles}/{share.expectedFiles} files
+                    </span>
+                    <span>·</span>
+                    <span>{formatShareDate(share.expiresAt)}</span>
+                  </div>
                 </div>
               </NavLink>
-              <div className="share-summary">
-                <span>
-                  {share.completedFiles}/{share.expectedFiles} files
-                </span>
-                <span>{formatShareDate(share.expiresAt)}</span>
+              <div className="share-row-actions">
+                {share.status === "active" && share.publicPath && (
+                  <button
+                    type="button"
+                    className="btn-copy-inline"
+                    onClick={() => handleQuickCopy(share)}
+                  >
+                    {copiedId === share.id ? "Copied" : "Copy link"}
+                  </button>
+                )}
+                <NavLink
+                  className="btn-manage-inline"
+                  to={`/shares/${encodeURIComponent(share.id)}`}
+                >
+                  Manage
+                </NavLink>
               </div>
             </li>
           ))}
@@ -856,160 +931,226 @@ function ShareDetail({ onUpdated }: { onUpdated: () => void }) {
 
   return (
     <section className="share-detail">
-      <NavLink className="text-link" to="/">
-        Back to dashboard
-      </NavLink>
-      <div className="share-detail-heading">
-        <div>
-          <div className="eyebrow">Manage share</div>
+      <div className="share-detail-top">
+        <NavLink className="back-link" to="/">
+          ← Back to dashboard
+        </NavLink>
+        <div className="share-detail-heading">
           <h1>{share.title}</h1>
+          <span className={`share-state share-state--${displayStatus}`}>
+            {displayStatus}
+          </span>
         </div>
-        <span className={`share-state share-state--${displayStatus}`}>
-          {displayStatus}
-        </span>
       </div>
-      <ShareFiles
-        key={share.id}
-        files={share.files}
-        completedFiles={share.completedFiles}
-        fileURL={
-          share.status !== "pending" && displayStatus !== "cleanup_pending"
-            ? (fileID) =>
-                `/api/shares/${encodeURIComponent(id)}/files/${encodeURIComponent(fileID)}`
-            : undefined
-        }
-      >
-        {displayStatus === "expired" && (
-          <p className="share-detail-notice">
-            This share is private. Choose a future expiration or no expiration
-            to restore the same public link during its grace period.
-          </p>
-        )}
-        {displayStatus === "revoked" && (
-          <p className="share-detail-notice">
-            This share is private. Reactivate it before expiration to restore
-            the same public link.
-          </p>
-        )}
-        {displayStatus === "cleanup_pending" && (
-          <p className="share-detail-notice">
-            {cleanupAction === "cancel"
-              ? "Cancellation queued. Uploaded portions and completed files are being removed."
-              : "Deletion queued. The public link is private while files and metadata are removed."}
-          </p>
-        )}
-        {share.publicPath && displayStatus === "active" && (
-          <div className="share-link-panel">
-            {!linkUncertain && (
-              <>
-                <label>
-                  Public link
-                  <input aria-label="Public link" readOnly value={publicURL} />
-                </label>
-                <div className="share-link-actions">
-                  <button type="button" disabled={busy} onClick={copyLink}>
-                    {copying ? "Copying..." : "Copy link"}
+
+      <div className="share-detail-grid">
+        <ShareFiles
+          key={share.id}
+          files={share.files}
+          completedFiles={share.completedFiles}
+          fileURL={
+            share.status !== "pending" && displayStatus !== "cleanup_pending"
+              ? (fileID) =>
+                  `/api/shares/${encodeURIComponent(id)}/files/${encodeURIComponent(fileID)}`
+              : undefined
+          }
+        >
+          <div className="share-controls-stack">
+            {displayStatus === "expired" && (
+              <p className="share-detail-notice">
+                This share is private. Choose a future expiration or no
+                expiration to restore the same public link during its grace
+                period.
+              </p>
+            )}
+            {displayStatus === "revoked" && (
+              <p className="share-detail-notice">
+                This share is private. Reactivate it before expiration to
+                restore the same public link.
+              </p>
+            )}
+            {displayStatus === "cleanup_pending" && (
+              <p className="share-detail-notice">
+                {cleanupAction === "cancel"
+                  ? "Cancellation queued. Uploaded portions and completed files are being removed."
+                  : "Deletion queued. The public link is private while files and metadata are removed."}
+              </p>
+            )}
+
+            {share.publicPath && displayStatus === "active" && (
+              <div className="panel-card share-link-panel">
+                {!linkUncertain && (
+                  <>
+                    <label className="field-group">
+                      <span>Public link</span>
+                      <input
+                        className="field-input mono-input"
+                        aria-label="Public link"
+                        readOnly
+                        value={publicURL}
+                      />
+                    </label>
+                    <div className="share-link-actions">
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        disabled={busy}
+                        onClick={copyLink}
+                      >
+                        {copying ? "Copying..." : "Copy link"}
+                      </button>
+                      <a
+                        className="btn-secondary open-public-share"
+                        href={share.publicPath}
+                      >
+                        Open public share
+                      </a>
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        disabled={busy}
+                        onClick={rotateLink}
+                      >
+                        {rotating ? "Rotating..." : "Rotate link"}
+                      </button>
+                    </div>
+                  </>
+                )}
+                {linkFeedback && (
+                  <p
+                    className={
+                      linkFeedback.kind === "error"
+                        ? "inline-alert"
+                        : "inline-status"
+                    }
+                    role={linkFeedback.kind === "error" ? "alert" : "status"}
+                  >
+                    {linkFeedback.message}
+                  </p>
+                )}
+              </div>
+            )}
+
+            {displayStatus !== "cleanup_pending" && (
+              <div className="panel-card">
+                <h2>Share settings</h2>
+                <form className="share-editor" onSubmit={save}>
+                  <label className="field-group">
+                    <span>Title</span>
+                    <input
+                      className="field-input"
+                      value={title}
+                      maxLength={255}
+                      onChange={(event) => setTitle(event.target.value)}
+                    />
+                  </label>
+                  <label className="field-group">
+                    <span>Message</span>
+                    <textarea
+                      className="field-input"
+                      value={message}
+                      maxLength={4000}
+                      rows={4}
+                      onChange={(event) => setMessage(event.target.value)}
+                    />
+                  </label>
+                  <label className="field-group">
+                    <span>Expiration</span>
+                    <input
+                      className="field-input"
+                      type="datetime-local"
+                      value={expiration}
+                      disabled={noExpiration}
+                      required={!noExpiration}
+                      onChange={(event) => setExpiration(event.target.value)}
+                    />
+                  </label>
+                  <label className="checkbox-field">
+                    <input
+                      type="checkbox"
+                      checked={noExpiration}
+                      onChange={(event) =>
+                        setNoExpiration(event.target.checked)
+                      }
+                    />
+                    No expiration
+                  </label>
+                  {saveError && (
+                    <p className="inline-alert" role="alert">
+                      {saveError}
+                    </p>
+                  )}
+                  <button type="submit" className="btn-primary" disabled={busy}>
+                    {saving ? "Saving..." : "Save changes"}
                   </button>
-                  <a className="open-public-share" href={share.publicPath}>
-                    Open public share
-                  </a>
-                  <button type="button" disabled={busy} onClick={rotateLink}>
-                    {rotating ? "Rotating..." : "Rotate link"}
-                  </button>
+                </form>
+
+                <div className="danger-section">
+                  {(displayStatus === "active" ||
+                    displayStatus === "revoked") && (
+                    <div className="share-access-actions">
+                      {!linkUncertain && (
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          disabled={busy}
+                          onClick={() =>
+                            changeAccess(
+                              displayStatus === "active" ? "revoked" : "active",
+                            )
+                          }
+                        >
+                          {changingAccess
+                            ? "Updating access..."
+                            : displayStatus === "active"
+                              ? "Revoke access"
+                              : "Reactivate share"}
+                        </button>
+                      )}
+                      {accessFeedback && (
+                        <p
+                          className={
+                            accessFeedback.kind === "error"
+                              ? "inline-alert"
+                              : "inline-status"
+                          }
+                          role={
+                            accessFeedback.kind === "error" ? "alert" : "status"
+                          }
+                        >
+                          {accessFeedback.message}
+                        </p>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="share-delete-actions">
+                    <button
+                      type="button"
+                      className="btn-danger-outline"
+                      disabled={busy}
+                      onClick={removeShare}
+                    >
+                      {deleting
+                        ? share.status === "pending"
+                          ? "Canceling..."
+                          : "Deleting..."
+                        : share.status === "pending"
+                          ? "Cancel upload batch"
+                          : "Permanently delete share"}
+                    </button>
+                    {deleteFeedback && (
+                      <p className="inline-alert" role="alert">
+                        {deleteFeedback}
+                      </p>
+                    )}
+                  </div>
                 </div>
-              </>
-            )}
-            {linkFeedback && (
-              <p role={linkFeedback.kind === "error" ? "alert" : "status"}>
-                {linkFeedback.message}
-              </p>
+              </div>
             )}
           </div>
-        )}
-        {(displayStatus === "active" || displayStatus === "revoked") && (
-          <div className="share-access-actions">
-            {!linkUncertain && (
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() =>
-                  changeAccess(
-                    displayStatus === "active" ? "revoked" : "active",
-                  )
-                }
-              >
-                {changingAccess
-                  ? "Updating access..."
-                  : displayStatus === "active"
-                    ? "Revoke access"
-                    : "Reactivate share"}
-              </button>
-            )}
-            {accessFeedback && (
-              <p role={accessFeedback.kind === "error" ? "alert" : "status"}>
-                {accessFeedback.message}
-              </p>
-            )}
-          </div>
-        )}
-        {displayStatus !== "cleanup_pending" && (
-          <>
-            <div className="share-delete-actions">
-              <button type="button" disabled={busy} onClick={removeShare}>
-                {deleting
-                  ? share.status === "pending"
-                    ? "Canceling..."
-                    : "Deleting..."
-                  : share.status === "pending"
-                    ? "Cancel upload batch"
-                    : "Permanently delete share"}
-              </button>
-              {deleteFeedback && <p role="alert">{deleteFeedback}</p>}
-            </div>
-            <form className="share-editor" onSubmit={save}>
-              <label>
-                Title
-                <input
-                  value={title}
-                  maxLength={255}
-                  onChange={(event) => setTitle(event.target.value)}
-                />
-              </label>
-              <label>
-                Message
-                <textarea
-                  value={message}
-                  maxLength={4000}
-                  rows={6}
-                  onChange={(event) => setMessage(event.target.value)}
-                />
-              </label>
-              <label>
-                Expiration
-                <input
-                  type="datetime-local"
-                  value={expiration}
-                  disabled={noExpiration}
-                  required={!noExpiration}
-                  onChange={(event) => setExpiration(event.target.value)}
-                />
-              </label>
-              <label className="checkbox-field">
-                <input
-                  type="checkbox"
-                  checked={noExpiration}
-                  onChange={(event) => setNoExpiration(event.target.checked)}
-                />
-                No expiration
-              </label>
-              {saveError && <p role="alert">{saveError}</p>}
-              <button type="submit" disabled={busy}>
-                {saving ? "Saving..." : "Save changes"}
-              </button>
-            </form>
-          </>
-        )}
-      </ShareFiles>
+        </ShareFiles>
+      </div>
     </section>
   );
 }
@@ -1021,358 +1162,29 @@ function toDateTimeLocal(expiresAt: number | null) {
   return local.toISOString().slice(0, 16);
 }
 
-function UploadArea({
-  config,
-  uppy,
-  onSharePublished,
-}: {
-  config: UploadConfig;
-  uppy: Uppy<ShareUploadMeta, Record<string, never>>;
-  onSharePublished: () => void;
-}) {
-  const [published, setPublished] = useState<OwnerShare | null>(null);
-  const [publishError, setPublishError] = useState(false);
-  const [batchStarted, setBatchStarted] = useState(false);
-  const [pendingShareID, setPendingShareID] = useState<string | null>(null);
-  const [canceling, setCanceling] = useState(false);
-  const [cancelError, setCancelError] = useState(false);
-  const [cancelQueued, setCancelQueued] = useState(false);
-  const [restorationStatus, setRestorationStatus] = useState<
-    "idle" | "checking" | "needs_files" | "resuming" | "error" | "discarded"
-  >("idle");
-  const notifySharePublished = useEffectEvent(onSharePublished);
-  const activeShareID = useRef<string | null>(null);
-  const preparing = useRef(false);
-  const cancellationRequested = useRef(false);
-  const cancellationInFlight = useRef<Promise<void> | null>(null);
-  const restorationInFlight = useRef<Promise<void> | null>(null);
-  const retryCancellation = useRef<() => void>(() => undefined);
-  const retryRestoration = useRef<() => void>(() => undefined);
-  useEffect(() => {
-    let disposed = false;
-    const cancelCurrentShare = () => {
-      const shareID = activeShareID.current;
-      if (!shareID) return Promise.resolve();
-      if (cancellationInFlight.current) return cancellationInFlight.current;
-      setCanceling(true);
-      setCancelError(false);
-      setCancelQueued(false);
-      const cancellation = cancelShareUpload(shareID)
-        .then(() => {
-          if (activeShareID.current === shareID) {
-            activeShareID.current = null;
-            setPendingShareID(null);
-            setBatchStarted(false);
-            setRestorationStatus("idle");
-          }
-          setPublished(null);
-          setCancelQueued(true);
-          notifySharePublished();
-        })
-        .catch(() => setCancelError(true))
-        .finally(() => {
-          if (cancellationInFlight.current === cancellation) {
-            cancellationInFlight.current = null;
-          }
-          setCanceling(false);
-        });
-      cancellationInFlight.current = cancellation;
-      return cancellation;
-    };
-    const restoreCurrentBatch = () => {
-      if (restorationInFlight.current) return restorationInFlight.current;
-      setRestorationStatus("checking");
-      const restoration = restoredShareFor(uppy)
-        .then((restored) => {
-          if (disposed) return;
-          if (!restored) {
-            uppy.clear();
-            setRestorationStatus("discarded");
-            return;
-          }
-          const { share, hasGhostFiles } = restored;
-          if (share.status === "active") {
-            setPublished(share);
-            uppy.clear();
-            setRestorationStatus("idle");
-            notifySharePublished();
-            return;
-          }
-          activeShareID.current = share.id;
-          cancellationRequested.current = false;
-          setPendingShareID(share.id);
-          setBatchStarted(true);
-          setRestorationStatus(hasGhostFiles ? "needs_files" : "resuming");
-          if (!hasGhostFiles) {
-            queueMicrotask(() => {
-              if (!disposed && activeShareID.current === share.id) {
-                uppy.emit("restore-confirmed");
-              }
-            });
-          }
-        })
-        .catch(() => {
-          if (disposed) return;
-          setRestorationStatus("error");
-        })
-        .finally(() => {
-          if (restorationInFlight.current === restoration) {
-            restorationInFlight.current = null;
-          }
-        });
-      restorationInFlight.current = restoration;
-      return restoration;
-    };
-    const prepare = async (fileIDs: string[]) => {
-      setPublished(null);
-      setPublishError(false);
-      setCancelError(false);
-      setCancelQueued(false);
-      setRestorationStatus("idle");
-      setBatchStarted(true);
-      preparing.current = true;
-      cancellationRequested.current = false;
-      let cancellationAttempted = false;
-      try {
-        await prepareShareUpload(uppy, fileIDs, undefined, (shareID) => {
-          activeShareID.current = shareID;
-          setPendingShareID(shareID);
-        });
-        if (cancellationRequested.current) {
-          cancellationAttempted = true;
-          await cancelCurrentShare();
-          throw new Error("upload batch canceled");
-        }
-      } catch (error) {
-        if (
-          cancellationRequested.current &&
-          activeShareID.current &&
-          !cancellationAttempted
-        ) {
-          await cancelCurrentShare();
-        }
-        if (!activeShareID.current) {
-          setBatchStarted(false);
-        }
-        throw error;
-      } finally {
-        preparing.current = false;
-      }
-    };
-    const onComplete = (result: {
-      successful?: readonly unknown[];
-      failed?: readonly unknown[];
-    }) => {
-      const shareID = activeShareID.current;
-      if (!shareID || cancellationRequested.current) return;
-      void publishedShareFor(result, shareID)
-        .then((share) => {
-          if (
-            activeShareID.current !== shareID ||
-            cancellationRequested.current
-          ) {
-            return;
-          }
-          setPublished(share);
-          if (share) {
-            activeShareID.current = null;
-            setPendingShareID(null);
-            setBatchStarted(false);
-            setRestorationStatus("idle");
-            uppy.clear();
-            notifySharePublished();
-          }
-        })
-        .catch(() => {
-          if (
-            activeShareID.current === shareID &&
-            !cancellationRequested.current
-          ) {
-            setPublishError(true);
-          }
-        });
-    };
-    const requestCancellation = () => {
-      cancellationRequested.current = true;
-      if (preparing.current) {
-        return;
-      }
-      void cancelCurrentShare();
-    };
-    const onRestored = () => void restoreCurrentBatch();
-    const onRestoreConfirmed = () => {
-      if (activeShareID.current) setRestorationStatus("resuming");
-    };
-    retryCancellation.current = requestCancellation;
-    retryRestoration.current = () => void restoreCurrentBatch();
-    const detachCancellationHandlers = installBatchCancellationHandlers(
-      uppy,
-      () =>
-        !cancellationRequested.current &&
-        Boolean(activeShareID.current || preparing.current),
-      requestCancellation,
-    );
-    uppy.addPreProcessor(prepare);
-    uppy.on("complete", onComplete);
-    uppy.on("restored", onRestored);
-    uppy.on("restore-confirmed", onRestoreConfirmed);
-    if (uppy.getState().recoveredState) {
-      void restoreCurrentBatch();
-    }
-    return () => {
-      disposed = true;
-      restorationInFlight.current = null;
-      uppy.removePreProcessor(prepare);
-      uppy.off("complete", onComplete);
-      uppy.off("restored", onRestored);
-      uppy.off("restore-confirmed", onRestoreConfirmed);
-      detachCancellationHandlers();
-      retryCancellation.current = () => undefined;
-      retryRestoration.current = () => undefined;
-    };
-  }, [uppy]);
-
-  const confirmCancellation = () => {
-    if (
-      window.confirm(
-        "Cancel this upload batch? Uploaded portions and completed files will be permanently removed.",
-      )
-    ) {
-      uppy.cancelAll();
-    }
-  };
-
-  return (
-    <section
-      className="upload-area"
-      aria-label="Upload files"
-      onClickCapture={(event) => {
-        if (
-          !batchStarted ||
-          !(event.target instanceof Element) ||
-          !event.target.closest(".uppy-Dashboard-Item-action--remove")
-        ) {
-          return;
-        }
-        event.preventDefault();
-        event.stopPropagation();
-        event.nativeEvent.stopImmediatePropagation();
-        confirmCancellation();
-      }}
-    >
-      {canceling || cancelError || restorationStatus === "checking" ? (
-        <div className="upload-loading" role="status">
-          {restorationStatus === "checking"
-            ? "Checking an interrupted upload batch..."
-            : canceling
-              ? "Canceling this upload batch..."
-              : "Resolve the previous batch cancellation before starting another upload."}
-        </div>
-      ) : restorationStatus === "error" ? (
-        <div className="upload-restore-actions">
-          <p role="alert">
-            The interrupted batch could not be checked. Its browser data has
-            been kept.
-          </p>
-          <button type="button" onClick={() => retryRestoration.current()}>
-            Retry restoration
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              uppy.clear();
-              setRestorationStatus("discarded");
-            }}
-          >
-            Discard browser data
-          </button>
-        </div>
-      ) : (
-        <Dashboard
-          uppy={uppy}
-          height={360}
-          proudlyDisplayPoweredByUppy={false}
-          hideProgressDetails={false}
-          hideCancelButton={true}
-          note={`Up to ${config.maxFilesPerDrop} files per drop. Transfers can be paused and resumed; removing a file after upload starts cancels the batch.`}
-        />
-      )}
-      {restorationStatus === "needs_files" && (
-        <p className="upload-restore-status" role="status">
-          This interrupted batch is valid, but some local files could not be
-          recovered. Reselect the requested files to resume from their saved
-          offsets.
-        </p>
-      )}
-      {restorationStatus === "resuming" && (
-        <p className="upload-restore-status" role="status">
-          Interrupted batch restored. Uploading from the last saved offsets.
-        </p>
-      )}
-      {restorationStatus === "discarded" && (
-        <p className="upload-restore-status" role="status">
-          Stale browser upload data was discarded because it no longer matched a
-          private share.
-        </p>
-      )}
-      {pendingShareID && (
-        <div className="upload-cancel-actions">
-          <button
-            type="button"
-            disabled={canceling}
-            onClick={confirmCancellation}
-          >
-            {canceling ? "Canceling..." : "Cancel upload batch"}
-          </button>
-          {cancelError && (
-            <>
-              <p role="alert">Cancellation could not be confirmed.</p>
-              <button
-                type="button"
-                disabled={canceling}
-                onClick={() => retryCancellation.current()}
-              >
-                Retry cancellation
-              </button>
-            </>
-          )}
-        </div>
-      )}
-      {cancelQueued && (
-        <p className="upload-cancel-status" role="status">
-          Batch cancellation queued. Uploaded data is being removed.
-        </p>
-      )}
-      {published?.publicPath && (
-        <p className="upload-complete" role="status">
-          Share ready: <a href={published.publicPath}>{published.publicPath}</a>
-        </p>
-      )}
-      {publishError && (
-        <p className="upload-error" role="alert">
-          Upload completed, but the share link could not be loaded. Refresh to
-          check its status.
-        </p>
-      )}
-    </section>
-  );
-}
-
 function About() {
   return (
     <section className="content-page">
-      <div className="eyebrow">Stage 3</div>
-      <h1>Reliable uploads, even when the connection is not.</h1>
-      <p>
-        Easy Media Share sends files in resumable chunks, keeps completed data
-        on your filesystem, and records ownership in SQLite. Authentication
-        remains at the edge with Authentik.
-      </p>
+      <div className="panel-card about-card">
+        <div className="eyebrow">Self-hosted homelab sharing</div>
+        <h1>Reliable uploads, even when the connection is not.</h1>
+        <p className="muted-copy">
+          Easy Media Share sends files in resumable chunks over tus, keeps
+          completed data on your own filesystem, records ownership in SQLite,
+          and supports native OS sharing via the <code>ems</code> CLI.
+        </p>
+      </div>
     </section>
   );
 }
 
-function PublicApp() {
+function PublicApp({
+  theme,
+  onToggleTheme,
+}: {
+  theme: Theme;
+  onToggleTheme: () => void;
+}) {
   return (
     <div className="app-shell public-shell">
       <header className="topbar public-topbar">
@@ -1382,8 +1194,18 @@ function PublicApp() {
           </span>
           <span>Easy Media Share</span>
         </span>
+        <button
+          type="button"
+          className="theme-toggle"
+          onClick={onToggleTheme}
+          aria-label={
+            theme === "dark" ? "Switch to light mode" : "Switch to dark mode"
+          }
+        >
+          {theme === "dark" ? "Light" : "Dark"}
+        </button>
       </header>
-      <main>
+      <main className="main-container public-container">
         <Routes>
           <Route path="s/:token" element={<PublicSharePage />} />
           <Route path="*" element={<PublicNotFound />} />
@@ -1424,14 +1246,19 @@ function PublicSharePage() {
   }
   return (
     <section className="public-share">
-      <div className="eyebrow">Shared files</div>
       <div className="public-share-heading">
-        <h1>{share.title}</h1>
-        <a className="download-all" href={publicDownloadAllURL(token)}>
+        <div>
+          <div className="eyebrow">Shared files</div>
+          <h1>{share.title}</h1>
+          {share.message && <p className="public-message">{share.message}</p>}
+        </div>
+        <a
+          className="btn-primary download-all"
+          href={publicDownloadAllURL(token)}
+        >
           Download all files
         </a>
       </div>
-      {share.message && <p className="intro">{share.message}</p>}
       <ShareFiles
         key={token}
         files={share.files}
@@ -1444,8 +1271,10 @@ function PublicSharePage() {
 function PublicNotFound() {
   return (
     <section className="content-page">
-      <div className="eyebrow">404</div>
-      <h1>This share is not available.</h1>
+      <div className="panel-card about-card">
+        <div className="eyebrow">404</div>
+        <h1>This share is not available.</h1>
+      </div>
     </section>
   );
 }
@@ -1453,11 +1282,13 @@ function PublicNotFound() {
 function NotFound() {
   return (
     <section className="content-page">
-      <div className="eyebrow">404</div>
-      <h1>This route does not exist.</h1>
-      <NavLink className="text-link" to="/">
-        Return to the dashboard
-      </NavLink>
+      <div className="panel-card about-card">
+        <div className="eyebrow">404</div>
+        <h1>This route does not exist.</h1>
+        <NavLink className="back-link" to="/">
+          Return to the dashboard
+        </NavLink>
+      </div>
     </section>
   );
 }
